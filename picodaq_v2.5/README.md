@@ -17,7 +17,7 @@
 ```powershell
  cd C:\Users\Romul\DAQ\Pico
 .\.venv\Scripts\Activate.ps1
-cd C:\Users\Romul\DAQ\Pico\picodaq
+cd C:\Users\Romul\DAQ\Pico\picodaq_v2.5
 ```
 
 ## v2.5
