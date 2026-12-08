@@ -1,0 +1,57 @@
+PicoDAQ (GUI) - settings reference
+==================================
+
+PicoDAQ v2.7 additions
+  Channel selection is isolated per channel. The rate plot always follows "View ch" and an enabled-only channel
+  is selected automatically. "All active channels" adds a live summary table.
+  Rate bin / Rolling window control the display only. "CSV rate bin" controls exported rate CSV binning and does
+  not change the acquisition or .pdaq timing. Pulse .csv export always preserves pulse timestamps.
+  Backup file every copies the active .pdaq into a timestamped safety backup at the configured file-size threshold.
+
+Every run gets its own folder:  <Folder>\<Prefix>_<YYYYmmdd_HHMMSS>\  containing
+  <run>.pdaq                       compact binary pulse data (decode with picodaq.decode / tools\analyze_run.py)
+  <run>.json                       settings, real start/end time, runtime, counters, rolling rates, notes
+  <run>_ch<A-D>_ph.csv             pulse-height spectrum        (if "Save histograms + rate as CSV" is ticked)
+  <run>_ch<A-D>_tot.csv            time-over-threshold spectrum
+  <run>_ch<A-D>_ph_tot.csv         2D PH x ToT matrix (sparse: non-empty bins only)
+  <run>_ch<A-D>_area.csv           area-over-threshold spectrum
+  <run>_ch<A-D>_rate.csv           rate vs time with error, variance and ROI rate
+Histogram CSVs contain the data since the last "Clear" click.
+
+Channels
+  Enable / Range    Per channel. Pulse heights are digitised relative to the range (smaller range = finer mV steps).
+  Resolution        ADC bits (8/12/14/15/16).
+
+Per-channel settings (edits the channel chosen in "Channel", which is also the plotted "View ch")
+  Coupling          DC or AC.            Edge   Rising or Falling (negative pulses).
+  Threshold         Counting threshold in mV (live-editable; red line on plots, draggable on the scope plot).
+  ROI rate / from / to   Pulse-height window (mV) for the ROI rate; draggable region on the PH marginal.
+  Multi-channel trigger  Trigger on an OR of all enabled channels (falls back to the trigger channel if unsupported).
+  Save histograms + rate as CSV after run   Writes the CSV files listed above.
+
+Timing and trigger
+  Sample interval   Target sample spacing (ns).   Pre/Post-trigger  Window around the trigger (ns); post must cover
+                    the pulse (1-3 us pulses: 4000 ns).
+  Trigger channel   Channel used for the hardware trigger (and as the fallback for multi-channel).
+  Auto trigger      Fire a trigger after N ms with no signal (0 = off).
+  Captures / batch, Max batch wait   Rapid-block size / longest wait. Does not change the rate values.
+
+Analysis
+  Filter, Integration tau, Differentiation tau   Optional pulse shaping before height/ToT extraction.
+  Re-trigger veto gap   Triggers within this gap after a pulse are vetoed (double-count / ringing correction).
+
+Storage
+  Record to disk, Folder, Prefix, Pulse encoding (legacy / 64-bit / 32-bit / 16-bit word), Store timestamps,
+  Waveforms (none/all/valid only) and Decimation, Run notes (saved into the json).
+
+Display
+  Rate bin          Width of each rate point (multiple of 0.01 s). A 0.25 s bin gives one point every 0.25 s; the x axis
+                    is always the run time. Other plots refresh every ~0.2 s.
+  Rate of           Valid pulses (view channel) or triggers (all channels).
+  Live-time corrected   Divide by live time instead of wall time.
+  PH / ToT bin group    Merge 1, 2, 4 ... bins in the displayed histograms.
+  Rolling window    Window (s) for the "rate +- std" numbers (total and ROI).
+  Valid pulses only, Log histograms, Overlay, Show waveforms, Auto-scale all (plots autoscale until you zoom/pan).
+
+Dead time / saturation panel: dead time, analysis backlog, analysis load, writer queue, acquisition blocked.
+Settings menu / Save settings: store all settings (including every per-channel value) to a json file.

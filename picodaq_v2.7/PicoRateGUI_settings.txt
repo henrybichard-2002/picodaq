@@ -1,0 +1,30 @@
+PicoRateGUI - settings reference
+================================
+
+Pick a channel tab (A-D). Each channel has its own settings; tick "Enable channel" to record it. The rate plot shows
+every enabled channel (solid = total rate, dashed = ROI rate, both with error bars).
+
+Per channel
+  Enable channel   Include this channel in the run.
+  Range            Full-scale input range (mV/V). Use the smallest range containing your pulses.
+  AC coupling      AC instead of DC coupling.
+  Negative pulses  Trigger on the falling edge.
+  Threshold        Trigger/counting threshold (mV). Also draggable on the spectrum (red dashed line); live-editable.
+  Enable ROI       Count pulses with LO <= pulse height <= HI separately. LO/HI are editable and draggable on the
+                   spectrum (shaded region); live-editable. The ROI rate curve appears as soon as ROI is enabled.
+
+Acquisition (all channels)
+  Resolution, Sample interval, Pre/Post window, Batch, Max batch wait, Re-trigger veto
+                   As in PicoRate_settings.txt. Post window must cover the full pulse (1-3 us pulses: 4000 ns).
+  Rate bin         Width of each rate point (s, multiple of 0.01).
+  Rolling window   Window (s) for the "rate +- std" numbers.
+  Simulate         Synthetic pulses, no scope.
+
+Output
+  Folder / Name    Output location and prefix.
+  Write run json   Settings, real start/end time, runtime and notes.
+  Only the rate CSV is written: <name>_<stamp>_rate.csv with columns
+  channel,t_mid_s,bin_s,rate_hz,rate_err_hz,rate_var_hz2,roi_rate_hz,roi_err_hz,roi_var_hz2,dead_frac
+  (rate_err = sqrt(N)/live time; var = err^2; dead_frac = fraction of the bin the scope was not live).
+
+Diagnostics panel: live fraction, trigger count, vetoed re-triggers, buffer/analysis load, errors.
