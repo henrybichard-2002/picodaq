@@ -123,6 +123,37 @@ def test_long_run_stays_fast():
     print(f"  updates {t_up:.2f}s total, one refresh {1e3 * t_draw:.1f} ms")
 
 
+
+
+def test_auto_bin_width():
+    from picodaq.rateview import AUTO_TARGET_POINTS, auto_bin_width
+    assert auto_bin_width(3.0, 0.25) == 0.25          # short run: the configured bin is fine
+    assert auto_bin_width(100.0, 0.25) == 1.0         # 100 s / 120 -> 0.83 -> next round width
+    assert auto_bin_width(3600.0, 0.25) == 30.0       # 1 h -> 120 points of 30 s
+    assert auto_bin_width(10.0, 2.0) == 2.0           # never finer than the configured bin
+    assert auto_bin_width(24 * 3600.0, 0.25) == 900.0
+    for span in (5, 60, 777, 3600, 36000):
+        assert span / auto_bin_width(span, 0.25) <= AUTO_TARGET_POINTS
+
+
+def test_auto_rebin_combines_counts():
+    """Auto-rebinned points are sums of the fine bins: rate = sum N / width, err = sqrt(sum N) / width."""
+    from picodaq.rateview import plot_bin_width, rate_arrays
+    rng = np.random.default_rng(3)
+    rb = RateBinner(None, rearm_s=0.0)
+    n = 360000  # 1 h
+    pul = rng.poisson(5.0, n).astype(float)
+    rb.add_fine(np.ones(n), np.full(n, 0.01), [pul, pul, pul, pul], [pul / 2, pul / 2, pul / 2, pul / 2])
+    rb.fine_s = 0.01
+    d = {"rate_mode": 2, "rate_bin_s": 0.25, "rate_of": 0, "deadtime_corrected": False}
+    assert plot_bin_width(rb, d) == 30.0
+    b, r, e, rr, re = rate_arrays(rb, d, 0, 0.0)
+    assert len(r) == 120 and np.all(b["width"] == 30.0)
+    exp = pul[:3000].sum()
+    assert abs(r[0] - exp / 30.0) < 1e-9 and abs(e[0] - np.sqrt(exp) / 30.0) < 1e-9
+    assert abs(rr[0] - exp / 60.0) < 1e-9
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

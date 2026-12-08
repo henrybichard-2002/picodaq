@@ -7,10 +7,14 @@
   tiles (trigger and valid-pulse rate, ROI share, dead time, pile-up and re-trigger-veto fractions, PH peak / mean /
   median, peak FWHM, clipped fraction with a range warning, ToT mean / median, pulses per channel, data rate).
   Only the visible page is redrawn. The gear button (F9) hides the settings column for a clean rate display.
+- **Three rate modes.** *Runtime bins*: the whole run, one point per rate bin. *Rolling live window*: only the
+  last "Live window" seconds, as rate bins with their +-sqrt(N) bars, plus the mean rate over that same window as a
+  dashed line with its +-sqrt(N) band; the plot scrolls with the run. *Full run (auto-rebin)*: the whole run rebinned
+  to a round width (0.05 s ... 1 h) so there are at most ~120 points however long the run; counts are summed, so a
+  merged point's error is sqrt(sum N) / its time.
 - **Rolling live rate fixed.** Since v2.7 the rolling-window mode divided the counts of the whole window by one
   10 ms bin unless "Live-time corrected" was on, so it read 100-6000x too high. Every binner result now carries the
-  wall width it covers (`width`, `roi_width`) and all rates are formed from it. Rolling points are plotted at the end
-  of their window with a shaded +-sqrt(N) band; runtime bins keep bars.
+  wall width it covers (`width`, `roi_width`) and all rates are formed from it.
 - **Error bars drawn properly.** pyqtgraph 0.13+ ignored the pair-connect option given at construction, so the
   +-sqrt(N) bars came out as a zigzag line. They are now vertical bars with end caps. The TOTAL readout also shows
   the bin-to-bin scatter (sigma over the rate bins in the readout window) next to the statistical error.

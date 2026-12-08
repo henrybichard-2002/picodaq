@@ -5,11 +5,13 @@ import sys
 import tempfile
 import time
 
+import numpy as np
+
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from pyqtgraph.Qt import QtWidgets  # noqa: E402
 
-from picodaq import gui, settings as S  # noqa: E402
+from picodaq import gui, rateview, settings as S  # noqa: E402
 
 
 def pump(app, seconds):
@@ -71,14 +73,49 @@ def main():
     ex, ey = w.rate.err.getData()
     assert w.rate.err.curve.opts["connect"] == "pairs" and len(ex) == 6 * len(x_rate)
     assert abs(ex[0] - ex[1]) < 1e-12 and ey[1] > ey[0]
-    # rolling-live mode without live-time correction must give the same rate as the runtime bins (v2.7 bug)
+    # rolling-live mode: only the last live-window seconds are shown, as rate bins with error bars, and the dashed
+    # window mean (no live-time correction) agrees with the runtime bins (v2.7 divided by one fine bin)
     r_bins = w.rate.curve.getData()[1][-8:].mean()
     w.rate.widgets["rate_mode"].setCurrentIndex(1)
     w.rate.widgets["live_window_s"].setValue(2.0)
     pump(app, 0.3)
-    r_roll = w.rate.curve.getData()[1][-1]
-    print(f"runtime-bin mean {r_bins:.0f} Hz, rolling-live last {r_roll:.0f} Hz")
+    xr, yr = w.rate.curve.getData()
+    span = w.binner.span_s
+    assert len(xr) >= 6 and xr.min() > span - 2.0 - w.S["rate_bin_s"] and xr.max() <= span, (xr.min(), xr.max(), span)
+    ex, _ = w.rate.err.getData()
+    assert len(ex) == 6 * len(xr) and w.rate.err.isVisible()
+    (x0, x1), _ = w.rate.p.vb.viewRange()
+    assert x1 - x0 < 2.5 and x1 >= span - 0.1, (x0, x1, span)
+    mx, my = w.rate.mean_line.getData()
+    r_roll = my[-1]
+    assert len(mx) == 2 and abs((mx[1] - mx[0]) - 2.0) < 0.05 and w.rate.mean_line.isVisible()
+    assert any(lbl.text == "Window mean  (band: ±√N)" for _, lbl in w.rate.legend.items)
+    print(f"runtime-bin mean {r_bins:.0f} Hz, rolling window mean {r_roll:.0f} Hz, {len(xr)} bins in window")
     assert 0.8 * r_bins < r_roll < 1.25 * r_bins, (r_bins, r_roll)
+    # the +-sqrt(N) band must follow the log axis and the kHz scale like the curves (it sat 1000x above in log mode)
+    w.rate.widgets["rate_log"].setChecked(True)
+    w.rate.widgets["rate_scale"].setCurrentIndex(1)
+    pump(app, 0.3)
+    mr, me = w.rate.window_mean[0] * 1e-3, w.rate.window_mean[1] * 1e-3
+    hi = w.rate.band_hi.curve.getData()[1][-1]
+    lo = w.rate.band_lo.curve.getData()[1][-1]
+    mid = w.rate.mean_line.curve.getData()[1][-1]
+    assert abs(hi - np.log10(mr + me)) < 1e-9 and abs(lo - np.log10(mr - me)) < 1e-9 and abs(mid - np.log10(mr)) < 1e-9
+    assert lo < w.rate.curve.curve.getData()[1][-1] < 10 * hi
+    w.rate.widgets["rate_log"].setChecked(False)
+    w.rate.widgets["rate_scale"].setCurrentIndex(0)
+    # full-run auto-rebin: the whole run, coarser round bins, combined errors
+    w.rate.widgets["rate_mode"].setCurrentIndex(2)
+    w.rate.widgets["rate_bin_s"].setValue(0.05)
+    pump(app, 0.3)
+    xa, ya = w.rate.curve.getData()
+    width = rateview.plot_bin_width(w.binner, w.S)
+    assert len(xa) <= rateview.AUTO_TARGET_POINTS and xa.min() < 1.0 and xa.max() > span - 2 * width
+    assert not any(lbl.text.startswith("Window mean") for _, lbl in w.rate.legend.items)
+    print(f"auto-rebin: {len(xa)} points of {width:g} s for a {span:.1f} s run")
+    w.rate.widgets["rate_mode"].setCurrentIndex(0)
+    w.rate.widgets["rate_bin_s"].setValue(0.25)
+    pump(app, 0.3)
     w.rate.widgets["rate_scale"].setCurrentIndex(1)
     pump(app, 0.5)
     assert "kHz" in w.header.total.sub.text() and "σ bins" in w.header.total.sub.text()

@@ -24,7 +24,7 @@ ENCODINGS = ["Legacy varint (full precision)", "64-bit word (lossless)", "32-bit
              "16-bit word (extreme compression)"]
 GROUPS = ["1", "2", "4", "8", "16", "32", "64"]
 ROI_MODES = ["Pulse height (PH)", "ToT", "Triangle in PH x ToT"]
-RATE_MODES = ["Runtime bins", "Rolling live window"]
+RATE_MODES = ["Runtime bins", "Rolling live window", "Full run (auto-rebin)"]
 # v2.7 stored index 0 = valid pulses of the viewed channel, 1 = triggers seen by the scope (its labels were swapped).
 RATE_OF = ["Valid pulses (view ch)", "Triggers (all channels)"]
 RATE_SCALES = ["Linear (Hz)", "kHz", "MHz"]
@@ -140,11 +140,13 @@ GLOBAL += [
       dec=3, step=0.01, suffix=" s", live=True),
 
     C("rate_mode", "Rate mode", RATE_MODES, 0, "rate",
-      "Runtime bins: one point per bin. Rolling live window: every point is the rate over the trailing window.",
+      "Runtime bins: the whole run, one point per rate bin. Rolling live window: only the last 'Live window' seconds,\n"
+      "as rate bins, with the mean over that window as a dashed line. Full run (auto-rebin): the whole run, rebinned\n"
+      "to a round width so there are at most ~120 points; errors are combined (sqrt of the summed counts).",
       live=True),
     F("rate_bin_s", "Rate bin", 0.05, 3600, 0.25, "rate", "Width of each rate point (multiple of 0.01 s).", dec=2,
       step=0.05, suffix=" s", live=True),
-    F("live_window_s", "Live window", 1, 3600, 60, "rate", "Trailing window of the rolling live mode.", dec=1,
+    F("live_window_s", "Live window", 1, 3600, 60, "rate", "Width of the plot (last N seconds) and of the dashed mean line in the rolling live mode.", dec=1,
       step=1, suffix=" s", live=True),
     F("rolling_window_s", "Readout window", 0.5, 3600, 10.0, "rate",
       "Window of the big TOTAL / ROI readouts: pulses in the last N seconds divided by the live time.", dec=1,

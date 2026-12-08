@@ -1,4 +1,13 @@
-"""Rate page: the rate-vs-time plot (total + ROI with Poisson error bars), its toolbar and the all-channel table."""
+"""Rate page: the rate-vs-time plot (total + ROI with Poisson error bars), its toolbar and the all-channel table.
+
+Three rate modes (``rate_mode``):
+
+0. Runtime bins: the whole run, one point per ``rate_bin_s``.
+1. Rolling live window: only the last ``live_window_s`` seconds, as ``rate_bin_s`` bins, plus the mean rate over
+   that window (dashed line with its +-sqrt(N) band) - the "rolling average" the window is named after.
+2. Full run (auto-rebin): the whole run, rebinned to a round width so there are never more than
+   ``AUTO_TARGET_POINTS`` points. Counts are summed, so the error of a merged point is sqrt(sum N) / live time.
+"""
 import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets
@@ -9,6 +18,17 @@ from .widgets import BLUE, RED, ErrBars, make_widget
 
 SCALES = [1.0, 1e-3, 1e-6]
 UNITS = ["Hz", "kHz", "MHz"]
+AUTO_TARGET_POINTS = 120
+# round bin widths (s) the auto-rebin mode chooses from
+AUTO_WIDTHS = (0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 5, 10, 15, 20, 30, 60, 120, 300, 600, 900, 1800, 3600)
+
+
+def auto_bin_width(span_s, min_s, target=AUTO_TARGET_POINTS):
+    """Smallest round width >= `min_s` that puts a run of `span_s` seconds into at most `target` points."""
+    for w in AUTO_WIDTHS:
+        if w + 1e-9 >= min_s and span_s / w <= target:
+            return float(w)
+    return float(max(AUTO_WIDTHS[-1], min_s))
 
 
 def _rates_from(b, d):
@@ -37,15 +57,33 @@ def _rates_from(b, d):
     return r, e, rr, re
 
 
+def plot_bin_width(binner, d):
+    """Bin width (s) of the points the rate plot shows in the current mode."""
+    if d["rate_mode"] == 2:
+        return auto_bin_width(binner.span_s, d["rate_bin_s"])
+    return float(d["rate_bin_s"])
+
+
 def rate_arrays(binner, d, ch, roi_t0):
-    """(bins, rate, err, roi_rate, roi_err) for channel `ch` (Hz). Points are at the bin centre (runtime bins) or
-    at the centre of the trailing window (rolling live); the ROI starts at the last ROI change."""
-    if d["rate_mode"] == 1:
-        b = binner.rolling_live(d["live_window_s"], ch, roi_t0)
+    """(bins, rate, err, roi_rate, roi_err) for channel `ch` (Hz), points at the bin centre; the ROI figures start
+    at the last ROI change. Modes 0 and 1 use `rate_bin_s` bins of the whole run (mode 1 is cut to the live
+    window when drawn); mode 2 uses the auto-rebin width and keeps the partial tail bin with its own width."""
+    if d["rate_mode"] == 2:
+        b = binner.bins(auto_bin_width(binner.span_s, d["rate_bin_s"]), ch, final=True, roi_start_s=roi_t0)
     else:
         b = binner.bins(d["rate_bin_s"], ch, roi_start_s=roi_t0)
     r, e, rr, re = _rates_from(b, d)
     return b, r, e, rr, re
+
+
+def window_rates(binner, d, ch, roi_t0, window_s):
+    """Scalar (rate, err, roi_rate, roi_err, width) over the trailing `window_s` seconds, same formulas as the plot."""
+    w = binner.window(window_s, ch, roi_t0)
+    if not w["width"] > 0:
+        return np.nan, np.nan, np.nan, np.nan, 0.0
+    b = {k: np.array([v]) for k, v in w.items()}
+    r, e, rr, re = _rates_from(b, d)
+    return float(r[0]), float(e[0]), float(rr[0]), float(re[0]), w["width"]
 
 
 def headline(binner, d, ch, roi_t0):
@@ -124,13 +162,17 @@ class RatePanel(QtWidgets.QWidget):
                                      symbolPen=None, name="ROI")
         self.roi_err = ErrBars(RED)
         self.p.addItem(self.roi_err)
-        # rolling-live mode: shaded +-sqrt(N) band instead of thousands of bars
+        # rolling-live mode: mean over the live window as a dashed line with its +-sqrt(N) band
+        dash = QtCore.Qt.DashLine
+        self.mean_line = pg.PlotDataItem(pen=pg.mkPen(BLUE, width=2, style=dash))
+        self.roi_mean_line = pg.PlotDataItem(pen=pg.mkPen(RED, width=2, style=dash))
         self.band_lo, self.band_hi = pg.PlotDataItem(), pg.PlotDataItem()
-        self.band = pg.FillBetweenItem(self.band_lo, self.band_hi, brush=pg.mkBrush(31, 119, 180, 60))
+        self.band = pg.FillBetweenItem(self.band_lo, self.band_hi, brush=pg.mkBrush(31, 119, 180, 50))
         self.roi_band_lo, self.roi_band_hi = pg.PlotDataItem(), pg.PlotDataItem()
-        self.roi_band = pg.FillBetweenItem(self.roi_band_lo, self.roi_band_hi, brush=pg.mkBrush(214, 39, 40, 60))
-        self.p.addItem(self.band)
-        self.p.addItem(self.roi_band)
+        self.roi_band = pg.FillBetweenItem(self.roi_band_lo, self.roi_band_hi, brush=pg.mkBrush(214, 39, 40, 50))
+        for item in (self.band, self.roi_band, self.mean_line, self.roi_mean_line):
+            self.p.addItem(item)
+        self._mean_legend = False
         self.manual = False
         self.p.vb.sigRangeChangedManually.connect(lambda *_: setattr(self, "manual", True))
 
@@ -143,63 +185,113 @@ class RatePanel(QtWidgets.QWidget):
         self.table.setVisible(False)
         v.addWidget(self.table)
         self.widgets["show_all_channels"].toggled.connect(self.table.setVisible)
-        self.last = None  # (bins, r, e, rr, re) of the last draw, used for the run json
+        self.last = None  # (bins, r, e, rr, re) of the last draw
+        self.window_mean = None  # rolling mode: (rate, err, roi_rate, roi_err, width) over the live window
 
     def reset(self):
-        for c in (self.curve, self.roi_curve, self.band_lo, self.band_hi, self.roi_band_lo, self.roi_band_hi):
+        for c in (self.curve, self.roi_curve, self.band_lo, self.band_hi, self.roi_band_lo, self.roi_band_hi,
+                  self.mean_line, self.roi_mean_line):
             c.setData([], [])
         self.err.setData()
         self.roi_err.setData()
         self.manual = False
         self.last = None
+        self.window_mean = None
 
     def autoscale(self):
         self.manual = False
         self.p.enableAutoRange()
         self.p.vb.enableAutoRange(axis=pg.ViewBox.XAxis, enable=False)
 
+    def _show_mean_legend(self, on):
+        if on == self._mean_legend:
+            return
+        self._mean_legend = on
+        if on:
+            self.legend.addItem(self.mean_line, "Window mean  (band: ±√N)")
+        else:
+            self.legend.removeItem(self.mean_line)
+
     def draw(self, binner, d, ch, roi_on, roi_t0, elapsed_s, running):
         """Redraw the plot for channel `ch`."""
         b, r, e, rr, re = rate_arrays(binner, d, ch, roi_t0)
         self.last = (b, r, e, rr, re)
         k = SCALES[d["rate_scale"]]
-        rolling = d["rate_mode"] == 1
+        mode = d["rate_mode"]
+        rolling = mode == 1
+        span = binner.span_s
+        win = float(d["live_window_s"])
         t = b["t"]
         ok = np.isfinite(r)
         ok2 = np.isfinite(rr) & roi_on
-        self.curve.setData(t[ok], r[ok] * k, symbol=None if rolling else "o")
-        self.roi_curve.setData(t[ok2], rr[ok2] * k, symbol=None if rolling else "s")
-        if rolling:
-            self.err.setData()
-            self.roi_err.setData()
-            self.band_lo.setData(t[ok], (r[ok] - e[ok]) * k)
-            self.band_hi.setData(t[ok], (r[ok] + e[ok]) * k)
-            self.roi_band_lo.setData(t[ok2], (rr[ok2] - re[ok2]) * k)
-            self.roi_band_hi.setData(t[ok2], (rr[ok2] + re[ok2]) * k)
+        if rolling:  # only the bins that overlap the trailing live window
+            inside = t + b["width"] / 2 > span - win + 1e-9
+            ok &= inside
+            ok2 &= inside
+        self.curve.setData(t[ok], r[ok] * k)
+        self.roi_curve.setData(t[ok2], rr[ok2] * k)
+        self.err.setData(x=t[ok], y=r[ok] * k, top=e[ok] * k, bottom=e[ok] * k)
+        self.roi_err.setData(x=t[ok2], y=rr[ok2] * k, top=re[ok2] * k, bottom=re[ok2] * k)
+
+        self.window_mean = None
+        if rolling and span > 0:
+            mr, me, mrr, mre, mw = window_rates(binner, d, ch, roi_t0, win)
+            self.window_mean = (mr, me, mrr, mre, mw)
+            x0, x1 = span - mw, span
+            xs = np.array([x0, x1])
+            if np.isfinite(mr):
+                self.mean_line.setData(xs, np.array([mr, mr]) * k)
+                self.band_lo.setData(xs, np.array([mr - me, mr - me]) * k)
+                self.band_hi.setData(xs, np.array([mr + me, mr + me]) * k)
+            else:
+                for item in (self.mean_line, self.band_lo, self.band_hi):
+                    item.setData([], [])
+            if roi_on and np.isfinite(mrr):
+                xr = np.array([max(x0, roi_t0), x1])
+                self.roi_mean_line.setData(xr, np.array([mrr, mrr]) * k)
+                self.roi_band_lo.setData(xr, np.array([mrr - mre, mrr - mre]) * k)
+                self.roi_band_hi.setData(xr, np.array([mrr + mre, mrr + mre]) * k)
+            else:
+                for item in (self.roi_mean_line, self.roi_band_lo, self.roi_band_hi):
+                    item.setData([], [])
         else:
-            self.err.setData(x=t[ok], y=r[ok] * k, top=e[ok] * k, bottom=e[ok] * k)
-            self.roi_err.setData(x=t[ok2], y=rr[ok2] * k, top=re[ok2] * k, bottom=re[ok2] * k)
-            for item in (self.band_lo, self.band_hi, self.roi_band_lo, self.roi_band_hi):
+            for item in (self.mean_line, self.roi_mean_line, self.band_lo, self.band_hi, self.roi_band_lo,
+                         self.roi_band_hi):
                 item.setData([], [])
-        self.band.setVisible(rolling)
-        self.roi_band.setVisible(rolling and roi_on)
+        for item in (self.mean_line, self.band):
+            item.setVisible(rolling)
+        for item in (self.roi_mean_line, self.roi_band):
+            item.setVisible(rolling and roi_on)
+        self._show_mean_legend(rolling)
         self.roi_curve.setVisible(roi_on)
-        self.roi_err.setVisible(roi_on and not rolling)
-        self.legend.items[0][1].setText("Total  (band: ±√N)" if rolling else "Total  (bars: ±√N)")
-        mode = ("rolling %g s window" % d["live_window_s"]) if d["rate_mode"] == 1 else ("%g s bins" % d["rate_bin_s"])
+        self.roi_err.setVisible(roi_on)
+
+        width = plot_bin_width(binner, d)
+        if rolling:
+            desc = f"last {win:g} s in {d['rate_bin_s']:g} s bins"
+        elif mode == 2:
+            desc = f"auto {width:g} s bins"
+        else:
+            desc = f"{d['rate_bin_s']:g} s bins"
         what = "triggers" if d["rate_of"] == 1 else f"valid pulses, channel {S.CH_NAMES[ch]}"
         corr = ", live-time corrected" if d["deadtime_corrected"] else ""
-        self.p.setTitle(f"Rate vs run time  —  {what}, {mode}{corr}", size="14pt")
+        self.p.setTitle(f"Rate vs run time  —  {what}, {desc}{corr}", size="14pt")
         self.p.setLabel("left", f"Rate ({UNITS[d['rate_scale']]})")
         self.p.setLogMode(y=bool(d["rate_log"]))
-        if running and not self.manual:
-            self.p.setXRange(0, max(elapsed_s, d["rate_bin_s"]), padding=0.02)
+        # the band edges are not plot items (only the fill is), so the log transform has to be applied to them here
+        for item in (self.band_lo, self.band_hi, self.roi_band_lo, self.roi_band_hi):
+            item.setLogMode(False, bool(d["rate_log"]))
+        if not self.manual:
+            if rolling:
+                x1 = max(span, elapsed_s if running else 0.0, win)
+                self.p.setXRange(x1 - win, x1, padding=0.02)
+            elif running:
+                self.p.setXRange(0, max(elapsed_s, width), padding=0.02)
 
-    def rolling_summary(self, d):
-        """v2.7 style mean/std over bins in the readout window of the last drawn arrays (for the run json)."""
-        if self.last is None:
-            return {}
-        b, r, e, rr, re = self.last
+    def rolling_summary(self, binner, d, ch, roi_t0):
+        """v2.7 style mean/std over `rate_bin_s` bins in the readout window (for the run json)."""
+        b = binner.bins(d["rate_bin_s"], ch, roi_start_s=roi_t0)
+        r, _, rr, _ = _rates_from(b, d)
         out = {}
         for key, arr in (("rolling_rate_hz", r), ("rolling_roi_rate_hz", rr)):
             m, sd, n = RateBinner.rolling(b["t_mid"], b["width"], arr, d["rolling_window_s"])

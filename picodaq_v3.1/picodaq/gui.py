@@ -372,7 +372,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rate.draw(self.binner, self.S, self.cur, bool(S.channel(self.S, self.cur)["roi_enabled"]),
                        self.roi_t0[self.cur], stats["elapsed_s"], False)
         rec.finish(end_dt, end_perf, stats, self.binner, self.S, self.tabs.notes.toPlainText(), self.roi_t0,
-                   self.rate.rolling_summary(self.S), self.engine)
+                   self.rate.rolling_summary(self.binner, self.S, self.cur, self.roi_t0[self.cur]), self.engine)
         self.rate_dirty = True
         self.trend_dirty = True
 

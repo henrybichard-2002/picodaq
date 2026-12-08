@@ -20,9 +20,11 @@ Window layout
                run time, live fraction, wall clock.
                RATE / DETAIL page buttons (F1 / F2) and the gear button (F9) that hides the settings column.
   Left column  Settings tabs (Run, Threshold / ROI, Acquisition, Storage) and the acquisition-health bars.
-  RATE page    Only the rate-vs-time plot (toolbar above it holds the rate settings). Runtime bins show +-sqrt(N)
-               bars, the rolling live window a shaded +-sqrt(N) band; the TOTAL readout also gives the bin-to-bin
-               scatter (sigma bins) for comparison with the statistical error.
+  RATE page    Only the rate-vs-time plot (toolbar above it holds the rate settings), +-sqrt(N) error bars on every
+               point. Rate modes: "Runtime bins" (whole run, one point per rate bin), "Rolling live window" (only
+               the last "Live window" seconds, with the mean over that window as a dashed line and band), "Full run
+               (auto-rebin)" (whole run rebinned to a round width so there are at most ~120 points, errors combined).
+               The TOTAL readout also gives the bin-to-bin scatter (sigma bins) next to the statistical error.
   DETAIL page  Metric tiles (trigger / valid / ROI rates, dead time, pile-up, veto, PH peak / FWHM / clipping, ToT,
                pulses per channel, data), spectra (PH with draggable ROI, PH x ToT heatmap, ToT, area over
                threshold), waveforms with the draggable threshold line, live-fraction / ROI-share trend.
