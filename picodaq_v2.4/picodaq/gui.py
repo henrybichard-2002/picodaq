@@ -1,0 +1,854 @@
+"""Live PicoScope DAQ window. All heavy lifting happens in the C++ core (daqcore)."""
+import json
+import math
+import os
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pyqtgraph as pg
+from pyqtgraph.Qt import QtCore, QtWidgets
+
+from . import daqcore
+
+UPDATE_MS = 50
+SPECTRA_MS = 200
+RANGES_MV = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]
+SETTINGS_FILE = Path(os.environ.get("APPDATA", Path.home())) / "PicoDAQ" / "settings.json"
+RANGES = ["10 mV", "20 mV", "50 mV", "100 mV", "200 mV", "500 mV", "1 V", "2 V", "5 V", "10 V", "20 V"]
+RESOLUTIONS = ["8 bit", "12 bit", "14 bit", "15 bit", "16 bit"]
+FILTERS = ["None", "Integrate (RC)", "Differentiate (CR)", "CR-RC"]
+SAVE_MODES = ["No waveforms", "All triggers", "Only valid pulses"]
+ENCODINGS = ["Legacy varint (full precision)", "64-bit word (lossless)", "32-bit word (fast streaming)",
+             "16-bit word (extreme compression)"]
+GROUPS = ["1", "2", "4", "8", "16", "32", "64"]
+CH_NAMES = "ABCD"
+
+
+def spin(lo, hi, val, dec=1, step=None, suffix=""):
+    s = QtWidgets.QDoubleSpinBox()
+    s.setRange(lo, hi)
+    s.setDecimals(dec)
+    s.setValue(val)
+    if step:
+        s.setSingleStep(step)
+    if suffix:
+        s.setSuffix(suffix)
+    return s
+
+
+def ispin(lo, hi, val):
+    s = QtWidgets.QSpinBox()
+    s.setRange(lo, hi)
+    s.setValue(val)
+    return s
+
+
+class ErrBars(pg.PlotDataItem):
+    """Vertical error bars as one segment list. (pg.ErrorBarItem reports a huge bounding box that wrecks autoscaling.)"""
+
+    def __init__(self, color):
+        super().__init__(pen=pg.mkPen(color, width=1.2), connect="pairs")
+
+    def setData(self, x=(), y=(), top=(), bottom=(), **_):
+        x = np.asarray(x, float); y = np.asarray(y, float)
+        if x.size == 0:
+            super().setData([], [])
+            return
+        xs = np.repeat(x, 2)
+        ys = np.empty(2 * x.size)
+        ys[0::2] = y - np.asarray(bottom, float)
+        ys[1::2] = y + np.asarray(top, float)
+        super().setData(xs, ys)
+
+
+class RateTracker:
+    """One rate point per `width` seconds of run time (closed bins only, Poisson errors)."""
+
+    def __init__(self, width):
+        self.width = width
+        self.reset()
+
+    def reset(self):
+        self.t, self.r, self.e = [], [], []
+        self.b_t0 = self.b_n0 = self.b_l0 = None
+        self.edge = None
+
+    def update(self, t, n, live=None):
+        """t: run time (s); n: cumulative count; live: cumulative live time (s) for dead-time correction."""
+        if self.b_t0 is None:
+            self.b_t0, self.b_n0, self.b_l0 = t, n, live
+            self.edge = t + self.width
+            return False
+        if t < self.edge - 1e-6:
+            return False
+        dt = t - self.b_t0
+        den = dt if live is None else max(live - self.b_l0, 1e-9)
+        dn = n - self.b_n0
+        self.t.append(self.b_t0 + dt / 2); self.r.append(dn / den); self.e.append(math.sqrt(max(dn, 0)) / den)
+        self.b_t0, self.b_n0, self.b_l0 = t, n, live
+        while self.edge <= t + 1e-9:
+            self.edge += self.width
+        return True
+
+    def arrays(self, _partial=None):
+        return np.array(self.t), np.array(self.r), np.array(self.e)
+
+    def rolling(self, window):
+        """mean and std of the per-bin rates in the last `window` seconds."""
+        if not self.t:
+            return 0.0, 0.0, 0
+        t = np.array(self.t); r = np.array(self.r)
+        v = r[t >= t[-1] + self.width / 2 - window]
+        return float(v.mean()), (float(v.std(ddof=1)) if len(v) > 1 else 0.0), len(v)
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("PicoScope Fast DAQ")
+        self.resize(1500, 900)
+        self.engine = daqcore.Engine()
+        self.rate = RateTracker(1.0)
+        self.rate_roi = RateTracker(1.0)
+        self.run_info = None
+        self.last_gen = -1
+        self.cur_rate = 0.0
+        self._rate_manual = False
+        self.roi_total = 0
+        self.t_wall = 0.0
+        self._build_ui()
+        self._register()
+        self.load_default_settings()
+        self.timer = QtCore.QTimer(self)
+        self.timer.setInterval(UPDATE_MS)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start()
+        self.set_running(False)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        pg.setConfigOptions(antialias=False, background="w", foreground="k")
+        split = QtWidgets.QSplitter()
+        self.setCentralWidget(split)
+
+        side = QtWidgets.QWidget()
+        sv = QtWidgets.QVBoxLayout(side)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(side)
+        scroll.setMinimumWidth(330)
+        scroll.setMaximumWidth(400)
+        split.addWidget(scroll)
+
+        # channels
+        g = QtWidgets.QGroupBox("Channels")
+        f = QtWidgets.QGridLayout(g)
+        self.ch_en, self.ch_rng = [], []
+        for i, n in enumerate(CH_NAMES):
+            cb = QtWidgets.QCheckBox(n); cb.setChecked(i == 0)
+            rc = QtWidgets.QComboBox(); rc.addItems(RANGES); rc.setCurrentIndex(7)
+            f.addWidget(cb, i, 0); f.addWidget(rc, i, 1)
+            self.ch_en.append(cb); self.ch_rng.append(rc)
+        self.coupling = QtWidgets.QComboBox(); self.coupling.addItems(["DC", "AC"])
+        self.resolution = QtWidgets.QComboBox(); self.resolution.addItems(RESOLUTIONS); self.resolution.setCurrentIndex(1)
+        f.addWidget(QtWidgets.QLabel("Coupling"), 4, 0); f.addWidget(self.coupling, 4, 1)
+        f.addWidget(QtWidgets.QLabel("Resolution"), 5, 0); f.addWidget(self.resolution, 5, 1)
+        sv.addWidget(g)
+
+        # timing + trigger
+        g = QtWidgets.QGroupBox("Timing and trigger")
+        f = QtWidgets.QFormLayout(g)
+        self.dt = spin(1, 10000, 16, 1, 1, " ns")
+        self.pre = spin(0, 1e6, 500, 0, 100, " ns")
+        self.post = spin(0, 1e6, 4000, 0, 100, " ns")
+        self.trig_ch = QtWidgets.QComboBox(); self.trig_ch.addItems(list(CH_NAMES))
+        self.edge = QtWidgets.QComboBox(); self.edge.addItems(["Rising", "Falling"])
+        self.thr = spin(0, 50000, 40, 1, 1, " mV")
+        self.auto = ispin(0, 100000, 0); self.auto.setSuffix(" ms (0 = off)")
+        self.batch = ispin(1, 100000, 2000)
+        self.batch_ms = ispin(10, 5000, 500); self.batch_ms.setSuffix(" ms")
+        for lbl, w in [("Sample interval", self.dt), ("Pre-trigger", self.pre), ("Post-trigger", self.post),
+                       ("Trigger channel", self.trig_ch), ("Edge", self.edge), ("Threshold", self.thr),
+                       ("Auto trigger", self.auto), ("Captures / batch", self.batch), ("Max batch wait", self.batch_ms)]:
+            f.addRow(lbl, w)
+        sv.addWidget(g)
+        self.thr.valueChanged.connect(self.on_threshold)
+
+        # analysis
+        g = QtWidgets.QGroupBox("Analysis")
+        f = QtWidgets.QFormLayout(g)
+        self.filter = QtWidgets.QComboBox(); self.filter.addItems(FILTERS)
+        self.int_tau = spin(1, 1e5, 50, 0, 10, " ns")
+        self.diff_tau = spin(1, 1e5, 200, 0, 10, " ns")
+        f.addRow("Filter", self.filter); f.addRow("Integration tau", self.int_tau); f.addRow("Differentiation tau", self.diff_tau)
+        sv.addWidget(g)
+
+        # storage
+        g = QtWidgets.QGroupBox("Storage (.pdaq, compact binary)")
+        f = QtWidgets.QFormLayout(g)
+        self.record = QtWidgets.QCheckBox("Record to disk"); self.record.setChecked(True)
+        self.outdir = QtWidgets.QLineEdit(str(Path.cwd() / "captures"))
+        self.prefix = QtWidgets.QLineEdit("run")
+        self.save_mode = QtWidgets.QComboBox(); self.save_mode.addItems(SAVE_MODES)
+        self.save_every = ispin(1, 100000, 1); self.save_every.setPrefix("every ")
+        self.encoding = QtWidgets.QComboBox(); self.encoding.addItems(ENCODINGS); self.encoding.setCurrentIndex(2)
+        self.stamps = QtWidgets.QCheckBox("Store timestamps (event + time deltas)"); self.stamps.setChecked(True)
+        self.notes = QtWidgets.QPlainTextEdit()
+        self.notes.setPlaceholderText("Notes for this run (saved to the run .json when it stops)")
+        self.notes.setFixedHeight(70)
+        f.addRow(self.record); f.addRow("Folder", self.outdir); f.addRow("Prefix", self.prefix)
+        f.addRow("Pulse encoding", self.encoding); f.addRow(self.stamps)
+        f.addRow("Waveforms", self.save_mode); f.addRow("Decimation", self.save_every)
+        f.addRow("Run notes", self.notes)
+        sv.addWidget(g)
+
+        # dead time / saturation monitor
+        g = QtWidgets.QGroupBox("Dead time / saturation")
+        f = QtWidgets.QFormLayout(g)
+        self.bars = {}
+        for key, lbl in (("dead", "Dead time"), ("backlog", "Analysis backlog"), ("busy", "Analysis load"),
+                         ("writer", "Writer queue"), ("wait", "Acq. blocked")):
+            b = QtWidgets.QProgressBar(); b.setRange(0, 100); b.setTextVisible(True); b.setFormat("%p%")
+            self.bars[key] = b
+            f.addRow(lbl, b)
+        self.sat_info = QtWidgets.QLabel("-")
+        self.sat_info.setWordWrap(True)
+        f.addRow(self.sat_info)
+        sv.addWidget(g)
+
+        # simulator
+        g = QtWidgets.QGroupBox("Simulator")
+        f = QtWidgets.QFormLayout(g)
+        self.sim = QtWidgets.QCheckBox("Use simulated pulses (no hardware)")
+        self.sim_rate = spin(1, 1e6, 5000, 0, 100, " Hz")
+        f.addRow(self.sim); f.addRow("Trigger rate", self.sim_rate)
+        sv.addWidget(g)
+
+        self.btn = QtWidgets.QPushButton("Start")
+        self.btn.setMinimumHeight(40)
+        self.btn.clicked.connect(self.toggle)
+        sv.addWidget(self.btn)
+        save_btn = QtWidgets.QPushButton("Save settings")
+        save_btn.setToolTip("Save current settings to a file (and into the run .json if a run is active)")
+        save_btn.clicked.connect(self.save_settings_clicked)
+        sv.addWidget(save_btn)
+        sv.addStretch(1)
+
+        # right: controls + plots
+        right = QtWidgets.QWidget()
+        rv = QtWidgets.QVBoxLayout(right)
+        bar = QtWidgets.QHBoxLayout()
+        self.view_ch = QtWidgets.QComboBox(); self.view_ch.addItems(list(CH_NAMES))
+        self.rate_w = spin(0.05, 3600, 0.25, 2, 0.05, " s")
+        self.rate_src = QtWidgets.QComboBox(); self.rate_src.addItems(["Triggers", "Valid pulses (view ch)"])
+        self.deadtime = QtWidgets.QCheckBox("Live-time (dead-time) corrected")
+        self.show_wf = QtWidgets.QCheckBox("Show waveforms"); self.show_wf.setChecked(True)
+        self.overlay = ispin(1, 256, 8)
+        self.valid_only = QtWidgets.QCheckBox("Valid pulses only")
+        self.logy = QtWidgets.QCheckBox("Log histograms")
+        clear = QtWidgets.QPushButton("Clear")
+        self.ph_group = QtWidgets.QComboBox(); self.ph_group.addItems(GROUPS); self.ph_group.setCurrentIndex(2)
+        self.tot_group = QtWidgets.QComboBox(); self.tot_group.addItems(GROUPS)
+        self.roi_on = QtWidgets.QCheckBox("ROI rate"); self.roi_on.setChecked(True)
+        self.roi_lo = spin(0, 50000, 100, 1, 5, " mV"); self.roi_hi = spin(0, 50000, 300, 1, 5, " mV")
+        bar2 = QtWidgets.QHBoxLayout()
+        for lbl, w in [("PH bin group", self.ph_group), ("ToT bin group", self.tot_group)]:
+            bar2.addWidget(QtWidgets.QLabel(lbl)); bar2.addWidget(w)
+        bar2.addWidget(self.roi_on)
+        bar2.addWidget(QtWidgets.QLabel("PH from")); bar2.addWidget(self.roi_lo)
+        bar2.addWidget(QtWidgets.QLabel("to")); bar2.addWidget(self.roi_hi)
+        bar2.addStretch(1)
+        for lbl, w in [("View ch", self.view_ch), ("Rate bin", self.rate_w), ("Rate of", self.rate_src)]:
+            bar.addWidget(QtWidgets.QLabel(lbl)); bar.addWidget(w)
+        bar.addWidget(self.deadtime); bar.addWidget(self.show_wf)
+        bar.addWidget(QtWidgets.QLabel("Overlay")); bar.addWidget(self.overlay)
+        bar.addWidget(self.valid_only); bar.addWidget(self.logy); bar.addWidget(clear); bar.addStretch(1)
+        rv.addLayout(bar)
+        rv.addLayout(bar2)
+        self.roll_w = spin(0.5, 3600, 10.0, 1, 1.0, " s")
+        self.merge = spin(0, 2000, 100, 0, 10, " ns")
+        self.big_rate = QtWidgets.QLabel("-"); self.big_roi_rate = QtWidgets.QLabel("-")
+        self.big_rate.setStyleSheet("font-size: 20px; font-weight: bold; color: #1f77b4;")
+        self.big_roi_rate.setStyleSheet("font-size: 20px; font-weight: bold; color: #d62728;")
+        auto_btn = QtWidgets.QPushButton("Auto-scale all")
+        auto_btn.clicked.connect(self.autoscale_all)
+        bar3 = QtWidgets.QHBoxLayout()
+        bar3.addWidget(QtWidgets.QLabel("Rolling window")); bar3.addWidget(self.roll_w)
+        bar3.addWidget(QtWidgets.QLabel("Rate:")); bar3.addWidget(self.big_rate)
+        bar3.addSpacing(20)
+        bar3.addWidget(QtWidgets.QLabel("ROI rate:")); bar3.addWidget(self.big_roi_rate)
+        bar3.addSpacing(20)
+        bar3.addWidget(QtWidgets.QLabel("Re-trigger veto gap")); bar3.addWidget(self.merge)
+        bar3.addWidget(auto_btn); bar3.addStretch(1)
+        rv.addLayout(bar3)
+        clear.clicked.connect(self.clear_all)
+        self.roi_on.toggled.connect(self.on_roi_changed)
+        self.roi_lo.valueChanged.connect(self.on_roi_changed)
+        self.roi_hi.valueChanged.connect(self.on_roi_changed)
+        self.valid_only.toggled.connect(lambda v: self.engine.set_waveform_valid_only(v))
+        self.rate_w.valueChanged.connect(self.on_rate_bin)
+        self.show_wf.toggled.connect(self.layout_plots)
+        self.view_ch.currentIndexChanged.connect(self.clear_all)
+        self.rate_src.currentIndexChanged.connect(self.clear_all)
+        self.deadtime.toggled.connect(self.clear_all)
+
+        self.gl = pg.GraphicsLayoutWidget()
+        rv.addWidget(self.gl, 1)
+        self.p_rate = self.gl.addPlot(row=0, col=0, title="Rate")
+        self.p_rate.setLabel("bottom", "Runtime", "s"); self.p_rate.setLabel("left", "Rate", "Hz")
+        self.p_rate.showGrid(x=True, y=True, alpha=0.3)
+        self.rate_curve = self.p_rate.plot(pen=pg.mkPen("#1f77b4", width=1.5), symbol="o", symbolSize=5,
+                                           symbolBrush="#1f77b4")
+        self.rate_err = ErrBars("#1f77b4")
+        self.p_rate.addItem(self.rate_err)
+        self.roi_curve = self.p_rate.plot(pen=pg.mkPen("#d62728", width=1.5), symbol="s", symbolSize=5,
+                                          symbolBrush="#d62728")
+        self.roi_err = ErrBars("#d62728")
+        self.p_rate.addItem(self.roi_err)
+        self.roi_label = pg.TextItem("", color="#d62728", anchor=(1, 0))
+        self.p_rate.addItem(self.roi_label, ignoreBounds=True)
+        # area over threshold (from PH and ToT)
+        self.p_area = self.gl.addPlot(row=1, col=0, title="Area over threshold = 0.5 x ToT x (PH - thr)")
+        self.p_area.setLabel("bottom", "Area", "mV ns"); self.p_area.setLabel("left", "Counts")
+        self.area_curve = self.p_area.plot(stepMode="center", fillLevel=0, brush=(60, 150, 70, 160), pen="k")
+
+        # PH vs ToT heatmap with PH (top) and ToT (right) marginals
+        self.p_ph = self.gl.addPlot(row=0, col=1, title="Pulse height")
+        self.p_ph.setLabel("left", "Counts")
+        self.p_hm = self.gl.addPlot(row=1, col=1)
+        self.p_hm.setLabel("bottom", "Pulse height", "mV"); self.p_hm.setLabel("left", "ToT", "ns")
+        self.p_tot = self.gl.addPlot(row=1, col=2)
+        self.p_tot.setLabel("bottom", "Counts")
+        self.p_ph.setXLink(self.p_hm)
+        self.p_tot.setYLink(self.p_hm)
+        self.hm_img = pg.ImageItem()
+        self.p_hm.addItem(self.hm_img)
+        self.ph_curve = self.p_ph.plot(stepMode="center", fillLevel=0, brush=(43, 92, 143, 160), pen="k")
+        self.tot_curve = self.p_tot.plot(pen=pg.mkPen((200, 90, 40), width=1.5))
+        thr_pen = pg.mkPen("r", width=2, style=QtCore.Qt.DashLine)
+        self.ph_thr = pg.InfiniteLine(angle=90, pen=thr_pen, label="thr", labelOpts={"position": 0.9, "color": "r"})
+        self.hm_thr = pg.InfiniteLine(angle=90, pen=thr_pen)
+        self.p_ph.addItem(self.ph_thr, ignoreBounds=True)
+        self.roi_region = pg.LinearRegionItem([100, 300], brush=(214, 39, 40, 40), pen=pg.mkPen("#d62728"))
+        self.p_ph.addItem(self.roi_region, ignoreBounds=True)
+        self.roi_region.sigRegionChangeFinished.connect(self.on_region_dragged)
+        self.p_hm.addItem(self.hm_thr, ignoreBounds=True)
+        self.hm_lut = self._iris_lut()
+        for p in (self.p_rate, self.p_area, self.p_ph, self.p_hm, self.p_tot):
+            p.showGrid(x=True, y=True, alpha=0.5)
+        for p in (self.p_hm, self.p_tot):
+            p.getAxis("bottom").setHeight(46)
+        for p in (self.p_ph, self.p_hm, self.p_rate, self.p_area):
+            p.getAxis("left").setWidth(62)
+        self.p_tot.getAxis("left").setStyle(showValues=False)
+        self.p_tot.getAxis("left").setWidth(10)
+        self.p_tot.getAxis("right").setWidth(0)
+        self.p_ph.getAxis("bottom").setStyle(showValues=False)
+        self.p_ph.getAxis("bottom").setHeight(10)
+        self.p_hm.getAxis("top").setHeight(0); self.p_tot.getAxis("top").setHeight(0)
+        self.p_tot.setLabel("top", "")
+        self.gl.ci.layout.setColumnStretchFactor(0, 3)
+        self.gl.ci.layout.setColumnStretchFactor(1, 4)
+        self.gl.ci.layout.setColumnStretchFactor(2, 2)
+
+        self.p_wf = self.gl.addPlot(row=2, col=0, colspan=3, title="Waveforms")
+        self.p_wf.setLabel("bottom", "Time relative to trigger", "ns"); self.p_wf.setLabel("left", "Voltage", "mV")
+        self.p_wf.showGrid(x=True, y=True, alpha=0.5)
+        self.wf_overlay = self.p_wf.plot(pen=pg.mkPen(color=(80, 80, 200, 70), width=1), connect="finite")
+        self.wf_latest = self.p_wf.plot(pen=pg.mkPen("k", width=1.5))
+        self.thr_line = pg.InfiniteLine(angle=0, movable=True, pen=pg.mkPen("r", width=2, style=QtCore.Qt.DashLine),
+                                        label="threshold {value:.1f} mV", labelOpts={"position": 0.95, "color": "r"})
+        self.trig_line = pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen("g", width=2, style=QtCore.Qt.DashLine),
+                                         label="trigger", labelOpts={"position": 0.95, "color": "g"})
+        self.p_wf.addItem(self.thr_line); self.p_wf.addItem(self.trig_line)
+        self.thr_line.sigPositionChangeFinished.connect(self.on_line_dragged)
+        self.markers = pg.ScatterPlotItem(size=10, pen="k")
+        self.p_wf.addItem(self.markers)
+        split.addWidget(right)
+        split.setStretchFactor(1, 1)
+        self.status = QtWidgets.QLabel("Idle")
+        self.statusBar().addWidget(self.status)
+        menu = self.menuBar().addMenu("&Settings")
+        for text, fn in (("Save settings as...", self.save_settings_as), ("Load settings...", self.load_settings_from),
+                         ("Save as startup default", self.save_default_settings)):
+            menu.addAction(text).triggered.connect(lambda _=False, f=fn: f())
+        for w in self.ch_rng:
+            w.currentIndexChanged.connect(self.update_scope_range)
+        self.view_ch.currentIndexChanged.connect(self.update_scope_range)
+        self.layout_plots()
+        self.update_scope_range()
+        self.p_rate.vb.sigRangeChangedManually.connect(lambda *_: setattr(self, "_rate_manual", True))
+
+    @staticmethod
+    def _iris_lut():
+        """cblind 'iris' colour-blind-safe map (registered in matplotlib as 'cb.iris'); viridis-like fallback."""
+        try:
+            import cblind  # noqa: F401
+            import matplotlib
+            cm = matplotlib.colormaps["cb.iris"]
+            return (cm(np.linspace(0, 1, 256))[:, :3] * 255).astype(np.uint8)
+        except Exception:
+            return pg.ColorMap([0, .25, .5, .75, 1], [(68, 1, 84), (59, 82, 139), (33, 145, 140), (94, 201, 98),
+                                                      (253, 231, 37)]).getLookupTable(0, 1, 256)
+
+    def update_spectra(self, ch):
+        log = self.logy.isChecked()
+        h2, phmax, tmax = self.engine.histogram2d(ch)
+        nph, nt = h2.shape
+        self.roi_total = self._roi_counts(h2, phmax)
+        g1, g2 = int(self.ph_group.currentText()), int(self.tot_group.currentText())
+        g1 = math.gcd(g1, nph) if nph else 1
+        g2 = math.gcd(g2, nt) if nt else 1
+        if g1 > 1 or g2 > 1:
+            h2 = h2.reshape(nph // g1, g1, nt // g2, g2).sum(axis=(1, 3), dtype=np.uint64)
+            nph, nt = h2.shape
+        thr = abs(self.thr.value())
+        self.ph_thr.setValue(thr); self.hm_thr.setValue(thr)
+        for p in (self.p_ph, self.p_area):
+            p.setLogMode(y=log)
+        self.p_tot.setLogMode(x=log)
+        php, tp = h2.sum(1), h2.sum(0)
+        if not php.any():
+            self.hm_img.clear()
+            self.ph_curve.setData([0, 1], [0])
+            self.area_curve.setData([0, 1], [0])
+            self.tot_curve.setData([0, 0], [0, 1])
+            return
+        dph, dt = phmax / nph, tmax / nt
+        i = np.flatnonzero(php); j = np.flatnonzero(tp)
+        i0, i1 = max(i[0] - 2, 0), min(i[-1] + 3, nph)
+        j0, j1 = max(j[0] - 2, 0), min(j[-1] + 3, nt)
+        sub = h2[i0:i1, j0:j1]
+
+        mx = float(sub.max())
+        v = np.log10(np.maximum(sub, 1)) / max(np.log10(mx), 1e-9) if log else sub / mx
+        idx = 1 + np.clip(v * 254, 0, 254).astype(np.uint8)
+        rgba = np.zeros(sub.shape + (4,), np.uint8)
+        nz = sub > 0
+        rgba[nz, :3] = self.hm_lut[idx[nz]]
+        rgba[nz, 3] = 255
+        self.hm_img.setImage(rgba, autoLevels=False)
+        self.hm_img.setRect(QtCore.QRectF(i0 * dph, j0 * dt, (i1 - i0) * dph, (j1 - j0) * dt))
+
+        floor = 0.5 if log else 0
+        xe = (i0 + np.arange(i1 - i0 + 1)) * dph
+        self.ph_curve.setData(xe, np.maximum(sub.sum(1), floor).astype(float))
+        ye = (j0 + np.arange(j1 - j0 + 1)) * dt
+        self.tot_curve.setData(np.repeat(np.maximum(sub.sum(0), floor).astype(float), 2), np.repeat(ye, 2)[1:-1])
+
+        pc = (i0 + np.arange(i1 - i0) + 0.5) * dph
+        tc = (j0 + np.arange(j1 - j0) + 0.5) * dt
+        area = 0.5 * tc[None, :] * np.maximum(pc - thr, 0)[:, None]
+        w = sub[nz]
+        a = area[nz]
+        if a.max() > a.min():
+            cnt, edges = np.histogram(a, bins=200, weights=w)
+        else:
+            cnt, edges = np.histogram(a, bins=3, range=(a.min() - 1, a.max() + 1), weights=w)
+        self.area_curve.setData(edges, np.maximum(cnt, floor).astype(float))
+
+    def _roi_counts(self, h2, phmax):
+        """Counts with pulse height inside the ROI, from the ungrouped PH x ToT histogram."""
+        if h2.size == 0:
+            return 0
+        d = phmax / h2.shape[0]
+        lo, hi = sorted((self.roi_lo.value(), self.roi_hi.value()))
+        i0 = int(round(lo / d)); i1 = int(round(hi / d))
+        return int(h2[max(i0, 0):max(i1, 0)].sum(dtype=np.uint64))
+
+    def on_roi_changed(self, *_):
+        lo, hi = sorted((self.roi_lo.value(), self.roi_hi.value()))
+        self.roi_region.blockSignals(True)
+        self.roi_region.setRegion((lo, hi))
+        self.roi_region.blockSignals(False)
+        self.roi_region.setVisible(self.roi_on.isChecked())
+        self.rate_roi.reset()
+        self.roi_curve.setData([], [])
+        self.roi_err.setData()
+        self.roi_curve.setVisible(self.roi_on.isChecked())
+        self.roi_err.setVisible(self.roi_on.isChecked())
+
+    def on_region_dragged(self):
+        lo, hi = self.roi_region.getRegion()
+        for w, v in ((self.roi_lo, lo), (self.roi_hi, hi)):
+            w.blockSignals(True); w.setValue(v); w.blockSignals(False)
+        self.on_roi_changed()
+
+    def layout_plots(self):
+        self.p_wf.setVisible(self.show_wf.isChecked())
+        lay = self.gl.ci.layout
+        lay.setRowStretchFactor(0, 2)
+        lay.setRowStretchFactor(1, 5)
+        lay.setRowStretchFactor(2, 4 if self.show_wf.isChecked() else 0)
+
+    def update_scope_range(self):
+        r = RANGES_MV[self.ch_rng[self.view_ch.currentIndex()].currentIndex()]
+        self.p_wf.setYRange(-r, r, padding=0)
+
+    # --------------------------------------------------------------- settings
+    def _register(self):
+        reg = {}
+        for i, n in enumerate(CH_NAMES):
+            reg[f"ch{n}_enabled"] = self.ch_en[i]
+            reg[f"ch{n}_range"] = self.ch_rng[i]
+        reg.update(coupling=self.coupling, resolution=self.resolution, sample_interval_ns=self.dt,
+                   pre_ns=self.pre, post_ns=self.post, trigger_channel=self.trig_ch, edge=self.edge,
+                   threshold_mv=self.thr, auto_trigger_ms=self.auto, batch=self.batch, batch_ms=self.batch_ms,
+                   filter=self.filter, int_tau_ns=self.int_tau, diff_tau_ns=self.diff_tau, record=self.record,
+                   folder=self.outdir, prefix=self.prefix, waveform_mode=self.save_mode,
+                   waveform_decimation=self.save_every, simulate=self.sim, sim_rate_hz=self.sim_rate,
+                   view_channel=self.view_ch, rate_bin_s=self.rate_w, rate_of=self.rate_src,
+                   deadtime_corrected=self.deadtime, show_waveforms=self.show_wf, overlay=self.overlay,
+                   valid_only=self.valid_only, log_scale=self.logy, encoding=self.encoding,
+                   store_timestamps=self.stamps, ph_bin_group=self.ph_group, tot_bin_group=self.tot_group,
+                   roi_enabled=self.roi_on, rolling_window_s=self.roll_w, retrigger_veto_ns=self.merge, roi_lo_mv=self.roi_lo, roi_hi_mv=self.roi_hi)
+        self.reg = reg
+
+    def get_settings(self):
+        out = {}
+        for k, w in self.reg.items():
+            if isinstance(w, QtWidgets.QCheckBox):
+                out[k] = w.isChecked()
+            elif isinstance(w, QtWidgets.QComboBox):
+                out[k] = w.currentIndex()
+            elif isinstance(w, QtWidgets.QLineEdit):
+                out[k] = w.text()
+            else:
+                out[k] = w.value()
+        return out
+
+    def apply_settings(self, d):
+        for k, v in d.items():
+            w = self.reg.get(k)
+            if w is None:
+                continue
+            try:
+                if isinstance(w, QtWidgets.QCheckBox):
+                    w.setChecked(bool(v))
+                elif isinstance(w, QtWidgets.QComboBox):
+                    w.setCurrentIndex(int(v))
+                elif isinstance(w, QtWidgets.QLineEdit):
+                    w.setText(str(v))
+                else:
+                    w.setValue(v)
+            except (TypeError, ValueError):
+                pass
+        self.update_scope_range()
+        self.on_roi_changed()
+
+    def save_settings_as(self):
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save settings", str(Path.cwd() / "settings.json"),
+                                                     "JSON (*.json)")
+        if p:
+            Path(p).write_text(json.dumps(self.get_settings(), indent=2))
+            self.statusBar().showMessage(f"Settings saved to {p}", 4000)
+
+    def load_settings_from(self):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load settings", str(Path.cwd()), "JSON (*.json)")
+        if p:
+            self.apply_settings(json.loads(Path(p).read_text()))
+
+    def save_default_settings(self):
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(self.get_settings(), indent=2))
+        self.statusBar().showMessage(f"Settings saved to {SETTINGS_FILE}", 4000)
+
+    def load_default_settings(self):
+        if SETTINGS_FILE.exists():
+            try:
+                self.apply_settings(json.loads(SETTINGS_FILE.read_text()))
+            except (OSError, ValueError):
+                pass
+
+    # ---------------------------------------------------------------- control
+    def config(self):
+        c = daqcore.Config()
+        c.ch_enabled = [cb.isChecked() for cb in self.ch_en]
+        c.ch_range = [r.currentIndex() for r in self.ch_rng]
+        c.coupling = 1 if self.coupling.currentText() == "DC" else 0
+        c.resolution = self.resolution.currentIndex()
+        c.target_dt_ns = self.dt.value()
+        c.pre_ns, c.post_ns = self.pre.value(), self.post.value()
+        c.trigger_channel = self.trig_ch.currentIndex()
+        c.rising = self.edge.currentIndex() == 0
+        c.threshold_mv = self.thr.value()
+        c.auto_trigger_ms = self.auto.value()
+        c.batch = self.batch.value()
+        c.max_batch_ms = self.batch_ms.value()
+        c.filter = self.filter.currentIndex()
+        c.int_tau_ns, c.diff_tau_ns = self.int_tau.value(), self.diff_tau.value()
+        c.save_waveforms = self.save_mode.currentIndex()
+        c.save_waveform_every = self.save_every.value()
+        c.encoding = self.encoding.currentIndex()
+        c.store_timestamps = self.stamps.isChecked()
+        c.waveform_ring = 256
+        c.merge_ns = self.merge.value()
+        c.simulate = self.sim.isChecked()
+        c.sim_rate_hz = self.sim_rate.value()
+        stamp = self._start_dt.strftime("%Y%m%d_%H%M%S")
+        d = Path(self.outdir.text()); d.mkdir(parents=True, exist_ok=True)
+        self._json_path = d / f"{self.prefix.text()}_{stamp}.json"
+        if self.record.isChecked():
+            c.output_path = str(d / f"{self.prefix.text()}_{stamp}.pdaq")
+        meta = {k: (v if not isinstance(v, Path) else str(v)) for k, v in dict(
+            coupling=self.coupling.currentText(), resolution=self.resolution.currentText(),
+            ranges=[r.currentText() for r in self.ch_rng], filter=self.filter.currentText(),
+            int_tau_ns=c.int_tau_ns, diff_tau_ns=c.diff_tau_ns, auto_trigger_ms=c.auto_trigger_ms,
+            batch=c.batch, started=stamp, settings=self.get_settings()).items()}
+        c.meta_json = json.dumps(meta)
+        return c
+
+    def toggle(self):
+        if self.engine.stats()["running"]:
+            self.finish_run()
+            return
+        self.engine.stop()
+        self._start_dt = datetime.now().astimezone()
+        self._start_perf = time.perf_counter()
+        cfg = self.config()
+        if not cfg.ch_enabled[cfg.trigger_channel]:
+            QtWidgets.QMessageBox.warning(self, "Config", "The trigger channel must be enabled.")
+            return
+        err = self.engine.start(cfg)
+        if err:
+            QtWidgets.QMessageBox.critical(self, "Start failed", err)
+            return
+        acq_dt = datetime.now().astimezone()
+        self.edge_rising = cfg.rising
+        self.view_ch.setCurrentIndex(cfg.trigger_channel)
+        self.clear_all()
+        self._rate_manual = False
+        self.on_rate_bin(self.rate_w.value())
+        self.set_running(True)
+        self.run_info = {
+            "run_name": self._json_path.stem,
+            "data_file": cfg.output_path or None,
+            "start_time": self._start_dt.isoformat(timespec="milliseconds"),
+            "start_unix": self._start_dt.timestamp(),
+            "acquisition_start_time": acq_dt.isoformat(timespec="milliseconds"),
+            "end_time": None, "runtime_s": None,
+            "settings": self.get_settings(),
+            "encoding": ENCODINGS[cfg.encoding],
+            "config": json.loads(cfg.meta_json),
+            "notes": self.notes.toPlainText(),
+            "status": "running",
+        }
+        self._write_run_json()
+
+    def _write_run_json(self):
+        try:
+            self._json_path.write_text(json.dumps(self.run_info, indent=2, default=str))
+        except OSError as ex:
+            self.statusBar().showMessage(f"Could not write run json: {ex}", 5000)
+
+    def save_settings_clicked(self):
+        """Save settings to a file; during a run also refresh the settings/notes stored in the run .json."""
+        if self.run_info is not None:
+            self.run_info["settings"] = self.get_settings()
+            self.run_info["notes"] = self.notes.toPlainText()
+            self._write_run_json()
+        self.save_settings_as()
+
+    def finish_run(self):
+        """Stop the engine and write the final run .json (end time, runtime, counters, notes, final settings)."""
+        # timestamps are taken at the stop request, before the (slow) engine shutdown
+        end = datetime.now().astimezone()
+        end_perf = time.perf_counter()
+        self.engine.stop()
+        self.set_running(False)
+        if self.run_info is None:
+            return
+        s = self.engine.stats()
+        info = self.run_info
+        info.update({
+            "end_time": end.isoformat(timespec="milliseconds"),
+            "end_unix": end.timestamp(),
+            "runtime_s": round(end_perf - self._start_perf, 3),
+            "acquisition_s": round(s["elapsed_s"], 3),
+            "live_s": round(s["live_s"], 3),
+            "dead_time_fraction": round(1 - s["live_s"] / s["elapsed_s"], 6) if s["elapsed_s"] > 0 else None,
+            "triggers": s["triggers"],
+            "triggers_seen": s["seen"],
+            "retriggers_vetoed": s["vetoed"],
+            "pileup_flagged": s["pileup"],
+            "pulses_per_channel": list(s["pulses"]),
+            "data_bytes": s["file_bytes"],
+            "waveforms_dropped": s["waves_dropped"],
+            "partial_batches": s["partial_batches"],
+            "analysis_busy_s": round(s["ana_busy_s"], 3),
+            "acq_blocked_s": round(s["acq_wait_s"], 3),
+            "encoding_params": {"word_bits": s["enc_bits"], "max_adc": s["max_adc_spec"], "amp_shift": s["amp_shift"]},
+            "settings_at_end": self.get_settings(),
+            "notes": self.notes.toPlainText(),
+            "status": "error: " + s["error"] if s["error"] else "completed",
+        })
+        for key, tr in (("rolling_rate_hz", self.rate), ("rolling_roi_rate_hz", self.rate_roi)):
+            m, sd, n = tr.rolling(self.roll_w.value())
+            info[key] = {"window_s": self.roll_w.value(), "mean": round(m, 3), "std": round(sd, 3), "bins": n}
+        self._write_run_json()
+        self.run_info = None
+        self.statusBar().showMessage(f"Run info written to {self._json_path}", 5000)
+
+    def on_rate_bin(self, v):
+        self.rate.width = v
+        self.rate_roi.width = v
+
+    def update_rolling(self):
+        w = self.roll_w.value()
+        m, sd, n = self.rate.rolling(w)
+        self.big_rate.setText(f"{m:,.1f} ? {sd:,.1f} Hz" if n else "-")
+        m, sd, n = self.rate_roi.rolling(w)
+        self.big_roi_rate.setText(f"{m:,.1f} ? {sd:,.1f} Hz" if n and self.roi_on.isChecked() else "-")
+
+    def autoscale_all(self):
+        self._rate_manual = False
+        for p in (self.p_rate, self.p_area, self.p_ph, self.p_hm, self.p_tot):
+            p.enableAutoRange()
+        self.p_rate.vb.enableAutoRange(axis=pg.ViewBox.XAxis, enable=False)
+
+    def set_running(self, running):
+        self.btn.setText("Stop" if running else "Start")
+        for w in (self.ch_en + self.ch_rng + [self.coupling, self.resolution, self.dt, self.pre, self.post,
+                  self.trig_ch, self.edge, self.auto, self.batch, self.batch_ms, self.filter, self.int_tau,
+                  self.diff_tau, self.record, self.outdir, self.prefix, self.save_mode, self.save_every,
+                  self.encoding, self.stamps, self.sim, self.sim_rate, self.merge]):
+            w.setEnabled(not running)
+
+    def clear_all(self):
+        self.engine.clear_histograms()
+        self.rate.reset()
+        self.rate_roi.reset()
+        self.last_gen = -1
+        self._spec_sig = None
+        self._sat_prev = None
+        self.rate_curve.setData([], [])
+        self.roi_curve.setData([], [])
+        self.rate_err.setData()
+        self.roi_err.setData()
+
+    def on_threshold(self, v):
+        self.engine.set_threshold(v)
+        self.thr_line.setValue(v if self.edge.currentIndex() == 0 else -v)
+
+    def on_line_dragged(self):
+        v = abs(self.thr_line.value())
+        self.thr.setValue(v)
+
+    # ---------------------------------------------------------------- refresh
+    def refresh(self):
+        s = self.engine.stats()
+        ch = self.view_ch.currentIndex()
+        if s["error"] and not getattr(self, "_err_shown", False) and not s["running"]:
+            self._err_shown = True
+            self.finish_run()
+            QtWidgets.QMessageBox.critical(self, "Acquisition error", s["error"])
+        elif not s["running"] and self.run_info is not None:
+            self.finish_run()
+        if s["running"]:
+            self._err_shown = False
+        sig = (s["triggers"], tuple(s["pulses"]), ch, self.logy.isChecked(), self.ph_group.currentText(),
+               self.tot_group.currentText(), self.thr.value(), self.roi_lo.value(), self.roi_hi.value())
+        now = time.monotonic()
+        if sig != getattr(self, "_spec_sig", None) and now - getattr(self, "_spec_t", 0.0) >= SPECTRA_MS / 1000.0:
+            self._spec_sig, self._spec_t = sig, now
+            self.update_spectra(ch)
+        n_src = s["seen"] if self.rate_src.currentIndex() == 0 else s["pulses"][ch]
+        live = s["live_s"] if self.deadtime.isChecked() else None
+        t = s["elapsed_s"]
+        if s["running"]:
+            if self.rate.update(t, n_src, live):
+                tt, rr, ee = self.rate.arrays()
+                self.rate_curve.setData(tt, rr)
+                self.rate_err.setData(x=tt, y=rr, top=ee, bottom=ee)
+                self.cur_rate = rr[-1]
+            if self.roi_on.isChecked():
+                h2, phmax, _t = self.engine.histogram2d(ch)
+                self.roi_total = self._roi_counts(h2, phmax)
+            if self.roi_on.isChecked() and self.rate_roi.update(t, self.roi_total, live):
+                tt, rr, ee = self.rate_roi.arrays()
+                self.roi_curve.setData(tt, rr)
+                self.roi_err.setData(x=tt, y=rr, top=ee, bottom=ee)
+            if not self._rate_manual:
+                self.p_rate.setXRange(0, max(t, self.rate.width), padding=0.02)
+            self.update_rolling()
+        self.update_saturation(s)
+        if self.show_wf.isChecked() and s["waveform_gen"] != self.last_gen:
+            self.last_gen = s["waveform_gen"]
+            self.draw_waveforms(s, ch)
+        live = 100.0 * s["live_s"] / s["elapsed_s"] if s["elapsed_s"] > 0 else 0
+        self.status.setText(
+            f"{'RUNNING' if s['running'] else 'Stopped'}   t={s['elapsed_s']:.1f}s   triggers={s['triggers']}   "
+            f"pulses={s['pulses'][ch]}   rate={self.cur_rate:.1f} Hz   live={live:.0f}%   "
+            f"dt={s['dt_ns']:.1f}ns   file={s['file_bytes'] / 1e6:.2f} MB   queue={s['writer_pending']}")
+
+    def update_saturation(self, s):
+        el = max(s["elapsed_s"], 1e-9)
+        now = time.monotonic()
+        prev = getattr(self, "_sat_prev", None)
+        if prev is None or now - prev[0] >= 1.0 or not s["running"]:
+            self._sat_prev = (now, s["file_bytes"], s["acq_wait_s"], s["ana_busy_s"], s["elapsed_s"], s["live_s"])
+            # 1 s windows: batches finish every ~0.1-0.5 s, shorter windows are lumpy
+            if prev and s["running"] and s["elapsed_s"] > prev[4]:
+                de = s["elapsed_s"] - prev[4]
+                self._sat_w = ((s["file_bytes"] - prev[1]) / max(now - prev[0], 1e-9) / 1e6,
+                               (s["acq_wait_s"] - prev[2]) / de, (s["ana_busy_s"] - prev[3]) / de,
+                               1 - (s["live_s"] - prev[5]) / de)
+            elif not s["running"] or prev is None:
+                self._sat_w = (0.0, s["acq_wait_s"] / el, s["ana_busy_s"] / el, 1 - s["live_s"] / el)
+        mbps, wait, busy, dead = getattr(self, "_sat_w", (0.0, 0.0, 0.0, 0.0))
+        vals = {"dead": dead, "backlog": s["full_depth"] / 2.0, "busy": busy,
+                "writer": s["writer_pending"] / 512.0, "wait": wait}
+        for k, v in vals.items():
+            v = min(max(v, 0.0), 1.0)
+            b = self.bars[k]
+            b.setValue(int(round(100 * v)))
+            col = "#2ca02c" if v < 0.3 else "#ff7f0e" if v < 0.7 else "#d62728"
+            b.setStyleSheet(f"QProgressBar::chunk {{ background: {col}; }}")
+        sat = vals["backlog"] >= 1.0 or vals["wait"] > 0.1 or vals["writer"] > 0.8
+        self.sat_info.setText(
+            f"Run-average dead time {100 * (1 - s['live_s'] / el):.1f}% | write {mbps:.2f} MB/s | "
+            f"waveforms dropped {s['waves_dropped']} | partial batches {s['partial_batches']}"
+            + ("\nBUFFER SATURATED: analysis/disk cannot keep up" if sat and s["running"] else ""))
+        self.sat_info.setStyleSheet("color: #d62728; font-weight: bold;" if sat and s["running"] else "")
+
+    def draw_waveforms(self, s, ch):
+        wf, res = self.engine.waveforms(ch)
+        if len(wf) == 0:
+            return
+        n = s["n_samples"]
+        tx = (np.arange(n) - s["pre_samples"]) * s["dt_ns"]
+        k = self.overlay.value()
+        old = wf[-k:-1]
+        if len(old):
+            gap = np.full((len(old), 1), np.nan, dtype=np.float32)
+            self.wf_overlay.setData(np.tile(np.append(tx, np.nan), len(old)),
+                                    np.hstack([np.asarray(old, np.float32), gap]).ravel())
+        else:
+            self.wf_overlay.setData([], [])
+        self.wf_latest.setData(tx, wf[-1])
+        r = res[-1]
+        if r[0] > 0:
+            thr = self.thr_line.value()
+            sign = 1.0 if self.edge.currentIndex() == 0 else -1.0
+            self.markers.setData(x=[r[3], r[4], r[5]], y=[thr, sign * r[1], thr],
+                                 brush=[pg.mkBrush("orange"), pg.mkBrush("m"), pg.mkBrush("c")])
+        else:
+            self.markers.setData([], [])
+
+    def closeEvent(self, e):
+        self.finish_run()
+        try:
+            self.save_default_settings()
+        except OSError:
+            pass
+        e.accept()
+
+
+def main():
+    app = QtWidgets.QApplication(sys.argv)
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec_() if hasattr(app, "exec_") else app.exec())
