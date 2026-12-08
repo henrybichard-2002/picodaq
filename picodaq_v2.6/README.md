@@ -20,6 +20,19 @@
 cd C:\Users\Romul\DAQ\Pico\picodaq_v2.6
 ```
 
+## v2.7
+
+- Saved-settings loading validates JSON types/options and reports incompatible values instead of silently ignoring them.
+- Channel selection now switches cleanly between enabled channels; only the selected channel controls the rate plot and
+  selecting B first when only B is enabled makes B the default view.
+- Acquisition settings are checked before starting, with warnings for disabled triggers, invalid ranges and unsafe timing.
+- Rate plots support independent rebinning and Hz/kHz/MHz/log scaling. CSV rate export has a separate bin setting and
+  defaults to the 10 ms engine histogram resolution, while `.pdaq` acquisition timing remains unchanged.
+- Rolling rate windows use only elapsed wall time in the selected window.
+- The UI displays real-world and elapsed time and can show a live all-active-channel summary.
+- PicoDAQ sets an above-normal process priority to reduce interference from simultaneous applications.
+- Recording data is snapshotted into `_backup_<timestamp>.pdaq` copies whenever the file-size threshold is reached.
+
 ## v2.6
 
 - Per-channel trigger source (`ch_trig`) and per-channel analysis windows (`pre/post/merge`), so A/B/C/D can trigger and

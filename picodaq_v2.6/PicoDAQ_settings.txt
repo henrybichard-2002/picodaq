@@ -1,6 +1,13 @@
 PicoDAQ (GUI) - settings reference
 ==================================
 
+PicoDAQ v2.7 additions
+  Channel selection is isolated per channel. The rate plot always follows "View ch" and an enabled-only channel
+  is selected automatically. "All active channels" adds a live summary table.
+  Rate bin / Rolling window control the display only. "CSV rate bin" controls exported rate CSV binning and does
+  not change the acquisition or .pdaq timing. Pulse .csv export always preserves pulse timestamps.
+  Backup file every copies the active .pdaq into a timestamped safety backup at the configured file-size threshold.
+
 Every run gets its own folder:  <Folder>\<Prefix>_<YYYYmmdd_HHMMSS>\  containing
   <run>.pdaq                       compact binary pulse data (decode with picodaq.decode / tools\analyze_run.py)
   <run>.json                       settings, real start/end time, runtime, counters, rolling rates, notes

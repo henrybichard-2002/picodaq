@@ -70,7 +70,7 @@ class RateBinner:
                     seen=seen, pulses=pul, roi=roi)
 
     def rolling_live(self, window_s, ch):
-        """Point-wise rolling rates over a fixed live-time window (seconds)."""
+        """Point-wise rolling rates over the most recent wall-clock window (seconds)."""
         n = len(self.seen)
         if n == 0:
             z = np.zeros(0)
@@ -89,10 +89,10 @@ class RateBinner:
         i0 = np.zeros(n, int)
         j = 0
         for i in range(n):
-            tgt = cs_l[i + 1] - window_s
-            while j < i and cs_l[j + 1] < tgt:
+            window_start = t_mid[i] - window_s
+            while j < i and (j + 1) * self.fine_s <= window_start:
                 j += 1
-            i0[i] = j
+            i0[i] = j + 1
         l = cs_l[np.arange(1, n + 1)] - cs_l[i0]
         s = cs_s[np.arange(1, n + 1)] - cs_s[i0]
         p = cs_p[np.arange(1, n + 1)] - cs_p[i0]

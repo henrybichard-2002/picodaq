@@ -1,0 +1,16 @@
+# Safety net for every version folder (each also has its own .gitignore)
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+*.pyd
+*.pdb
+*.lib
+*.exp
+*.obj
+*.dll
+*.pdaq
+captures/
+.venv/
+.vscode/

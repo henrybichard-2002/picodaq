@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import shutil
 import sys
 import time
 from datetime import datetime
@@ -78,7 +79,7 @@ class ErrBars(pg.PlotDataItem):
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("PicoScope Fast DAQ")
+        self.setWindowTitle("PicoDAQ v2.7")
         self.resize(1500, 900)
         self.engine = daqcore.Engine()
         self.chs = [
@@ -98,6 +99,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._rate_manual = False
         self.roi_total = 0
         self.t_wall = 0.0
+        self._backup_last_mb = 0.0
+        self._backup_files = []
+        self._set_process_priority()
         self._build_ui()
         self._register()
         self.load_default_settings()
@@ -210,12 +214,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.save_every = ispin(1, 100000, 1); self.save_every.setPrefix("every ")
         self.encoding = QtWidgets.QComboBox(); self.encoding.addItems(ENCODINGS); self.encoding.setCurrentIndex(2)
         self.stamps = QtWidgets.QCheckBox("Store timestamps (event + time deltas)"); self.stamps.setChecked(True)
+        self.backup_mb = ispin(10, 10000, 100); self.backup_mb.setSuffix(" MB")
+        self.backup_mb.setToolTip("Create a safety copy each time the .pdaq file grows by this much")
         self.notes = QtWidgets.QPlainTextEdit()
         self.notes.setPlaceholderText("Notes for this run (saved to the run .json when it stops)")
         self.notes.setFixedHeight(70)
         f.addRow(self.record); f.addRow("Folder", self.outdir); f.addRow("Prefix", self.prefix)
         f.addRow("Pulse encoding", self.encoding); f.addRow(self.stamps)
         f.addRow("Waveforms", self.save_mode); f.addRow("Decimation", self.save_every)
+        f.addRow("Backup file every", self.backup_mb)
         f.addRow("Run notes", self.notes)
         sv.addWidget(g)
 
@@ -261,6 +268,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.live_win = spin(1, 3600, 60, 1, 1, " s")
         self.rate_src = QtWidgets.QComboBox(); self.rate_src.addItems(["Triggers", "Valid pulses (view ch)"])
         self.deadtime = QtWidgets.QCheckBox("Live-time (dead-time) corrected")
+        self.rate_scale = QtWidgets.QComboBox(); self.rate_scale.addItems(["Linear (Hz)", "kHz", "MHz"])
+        self.rate_log = QtWidgets.QCheckBox("Log rate axis")
+        self.csv_rate_bin = spin(0.01, 3600, 0.01, 3, 0.01, " s")
+        self.csv_rate_bin.setToolTip("CSV export binning; does not change acquisition or .pdaq timing resolution")
+        self.show_all = QtWidgets.QCheckBox("All active channels")
+        self.show_all.setChecked(False)
         self.show_wf = QtWidgets.QCheckBox("Show waveforms"); self.show_wf.setChecked(True)
         self.overlay = ispin(1, 256, 8)
         self.valid_only = QtWidgets.QCheckBox("Valid pulses only")
@@ -275,7 +288,10 @@ class MainWindow(QtWidgets.QMainWindow):
         for lbl, w in [("View ch", self.view_ch), ("Rate mode", self.rate_mode), ("Rate bin", self.rate_w),
                        ("Live win", self.live_win), ("Rate of", self.rate_src)]:
             bar.addWidget(QtWidgets.QLabel(lbl)); bar.addWidget(w)
-        bar.addWidget(self.deadtime); bar.addWidget(self.show_wf)
+        bar.addWidget(QtWidgets.QLabel("Rate scale")); bar.addWidget(self.rate_scale)
+        bar.addWidget(self.rate_log); bar.addWidget(self.deadtime); bar.addWidget(self.show_wf)
+        bar.addWidget(QtWidgets.QLabel("CSV rate bin")); bar.addWidget(self.csv_rate_bin)
+        bar.addWidget(self.show_all)
         bar.addWidget(QtWidgets.QLabel("Overlay")); bar.addWidget(self.overlay)
         bar.addWidget(self.valid_only); bar.addWidget(self.logy); bar.addWidget(clear); bar.addStretch(1)
         rv.addLayout(bar)
@@ -296,6 +312,21 @@ class MainWindow(QtWidgets.QMainWindow):
         bar3.addWidget(QtWidgets.QLabel("Re-trigger veto gap")); bar3.addWidget(self.merge)
         bar3.addWidget(auto_btn); bar3.addStretch(1)
         rv.addLayout(bar3)
+        time_bar = QtWidgets.QHBoxLayout()
+        self.real_time_label = QtWidgets.QLabel("Real time: --")
+        self.elapsed_time_label = QtWidgets.QLabel("Elapsed: 0.00 s")
+        self.real_time_label.setStyleSheet("font-weight: bold;")
+        self.elapsed_time_label.setStyleSheet("font-weight: bold;")
+        time_bar.addWidget(self.real_time_label); time_bar.addWidget(self.elapsed_time_label)
+        time_bar.addStretch(1)
+        rv.addLayout(time_bar)
+        self.all_table = QtWidgets.QTableWidget(4, 6)
+        self.all_table.setHorizontalHeaderLabels(["Channel", "Enabled", "Total", "ROI", "Pulses", "Live %"])
+        self.all_table.verticalHeader().setVisible(False)
+        self.all_table.horizontalHeader().setStretchLastSection(True)
+        self.all_table.setMaximumHeight(180)
+        self.all_table.setVisible(False)
+        rv.addWidget(self.all_table)
         clear.clicked.connect(self.clear_all)
         self.roi_on.toggled.connect(self.on_roi_changed)
         self.roi_mode.currentIndexChanged.connect(self.on_roi_changed)
@@ -316,6 +347,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rate_src.currentIndexChanged.connect(self.on_rate_bin)
         self.deadtime.toggled.connect(self.on_rate_bin)
         self.roll_w.valueChanged.connect(self.on_rate_bin)
+        self.rate_scale.currentIndexChanged.connect(self.on_rate_bin)
+        self.rate_log.toggled.connect(self.on_rate_bin)
+        self.show_all.toggled.connect(self.all_table.setVisible)
 
         self.gl = pg.GraphicsLayoutWidget()
         rv.addWidget(self.gl, 1)
@@ -404,6 +438,8 @@ class MainWindow(QtWidgets.QMainWindow):
         for w in self.ch_rng:
             w.currentIndexChanged.connect(self.update_scope_range)
         self.view_ch.currentIndexChanged.connect(self.update_scope_range)
+        for cb in self.ch_en:
+            cb.toggled.connect(self._on_channel_enabled)
         self.layout_plots()
         self.update_scope_range()
         self.p_rate.vb.sigRangeChangedManually.connect(lambda *_: setattr(self, "_rate_manual", True))
@@ -553,6 +589,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.last_gen = -1
         self._rate_dirty = True
 
+    def _on_channel_enabled(self, *_):
+        enabled = [cb.isChecked() for cb in self.ch_en]
+        cur = self.view_ch.currentIndex()
+        if not enabled[cur]:
+            first = next((i for i, on in enumerate(enabled) if on), None)
+            if first is not None:
+                self.view_ch.setCurrentIndex(first)
+        self._rate_dirty = True
+
     def _push_roi(self, ch):
         c = self.chs[ch]
         if not c["roi_on"]:
@@ -627,7 +672,9 @@ class MainWindow(QtWidgets.QMainWindow):
                    deadtime_corrected=self.deadtime, show_waveforms=self.show_wf, overlay=self.overlay,
                    valid_only=self.valid_only, log_scale=self.logy, encoding=self.encoding,
                    store_timestamps=self.stamps, ph_bin_group=self.ph_group, tot_bin_group=self.tot_group,
-                   rolling_window_s=self.roll_w, retrigger_veto_ns=self.merge)
+                   rolling_window_s=self.roll_w, retrigger_veto_ns=self.merge, backup_mb=self.backup_mb,
+                   csv_rate_bin_s=self.csv_rate_bin, rate_scale=self.rate_scale, rate_log=self.rate_log,
+                   show_all_channels=self.show_all)
         self.reg = reg
 
     def get_settings(self):
@@ -657,6 +704,9 @@ class MainWindow(QtWidgets.QMainWindow):
                "roi_lo_mv": "lo", "roi_hi_mv": "hi", "roi_tlo_ns": "tlo", "roi_thi_ns": "thi", "roi_tri": "tri"}
 
     def apply_settings(self, d):
+        if not isinstance(d, dict):
+            raise ValueError("Settings file must contain a JSON object")
+        def_bool = lambda v: v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
         for k, f in self.CH_KEYS.items():
             if k in d:
                 for c in self.chs:
@@ -665,7 +715,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         if len(tri) == 6:
                             c[f] = tri
                     else:
-                        c[f] = type(c[f])(d[k])
+                        c[f] = def_bool(d[k]) if isinstance(c[f], bool) else type(c[f])(d[k])
         for i, n in enumerate(CH_NAMES):
             for k, f in self.CH_KEYS.items():
                 if f"ch{n}_{k}" in d:
@@ -675,7 +725,7 @@ class MainWindow(QtWidgets.QMainWindow):
                             if len(tri) == 6:
                                 self.chs[i][f] = tri
                         else:
-                            self.chs[i][f] = type(self.chs[i][f])(d[f"ch{n}_{k}"])
+                            self.chs[i][f] = def_bool(d[f"ch{n}_{k}"]) if isinstance(self.chs[i][f], bool) else type(self.chs[i][f])(d[f"ch{n}_{k}"])
                     except (TypeError, ValueError):
                         pass
         for k, v in d.items():
@@ -684,15 +734,26 @@ class MainWindow(QtWidgets.QMainWindow):
                 continue
             try:
                 if isinstance(w, QtWidgets.QCheckBox):
-                    w.setChecked(bool(v))
+                    w.setChecked(def_bool(v))
                 elif isinstance(w, QtWidgets.QComboBox):
-                    w.setCurrentIndex(int(v))
+                    if isinstance(v, str):
+                        ix = w.findText(v)
+                        if ix >= 0:
+                            w.setCurrentIndex(ix)
+                        else:
+                            raise ValueError(f"Unknown option {v!r} for {k}")
+                    else:
+                        ix = int(v)
+                        if 0 <= ix < w.count():
+                            w.setCurrentIndex(ix)
+                        else:
+                            raise ValueError(f"Option index {ix} out of range for {k}")
                 elif isinstance(w, QtWidgets.QLineEdit):
                     w.setText(str(v))
                 else:
                     w.setValue(v)
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as ex:
+                raise ValueError(f"Invalid saved setting '{k}': {ex}") from ex
         self._load_ch(self._cur)
         self.update_scope_range()
         for i in range(4):
@@ -704,27 +765,91 @@ class MainWindow(QtWidgets.QMainWindow):
         p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save settings", str(Path.cwd() / "settings.json"),
                                                      "JSON (*.json)")
         if p:
-            Path(p).write_text(json.dumps(self.get_settings(), indent=2))
+            path = Path(p)
+            temp = path.with_name(path.name + ".tmp")
+            temp.write_text(json.dumps(self.get_settings(), indent=2), encoding="utf-8")
+            temp.replace(path)
             self.statusBar().showMessage(f"Settings saved to {p}", 4000)
 
     def load_settings_from(self):
         p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load settings", str(Path.cwd()), "JSON (*.json)")
         if p:
-            self.apply_settings(json.loads(Path(p).read_text()))
+            try:
+                d = json.loads(Path(p).read_text(encoding="utf-8-sig"))
+                self.apply_settings(d)
+                self.statusBar().showMessage(f"Settings loaded from {p}", 4000)
+            except (OSError, json.JSONDecodeError, ValueError) as ex:
+                QtWidgets.QMessageBox.critical(self, "Could not load settings",
+                                               f"{p}\n\n{ex}")
 
     def save_default_settings(self):
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        SETTINGS_FILE.write_text(json.dumps(self.get_settings(), indent=2))
+        temp = SETTINGS_FILE.with_name(SETTINGS_FILE.name + ".tmp")
+        temp.write_text(json.dumps(self.get_settings(), indent=2), encoding="utf-8")
+        temp.replace(SETTINGS_FILE)
         self.statusBar().showMessage(f"Settings saved to {SETTINGS_FILE}", 4000)
 
     def load_default_settings(self):
         if SETTINGS_FILE.exists():
             try:
-                self.apply_settings(json.loads(SETTINGS_FILE.read_text()))
+                self.apply_settings(json.loads(SETTINGS_FILE.read_text(encoding="utf-8-sig")))
             except (OSError, ValueError):
-                pass
+                self.statusBar().showMessage("Startup settings ignored: file is invalid or from an incompatible version", 5000)
 
     # ---------------------------------------------------------------- control
+    @staticmethod
+    def _set_process_priority():
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            ABOVE_NORMAL_PRIORITY_CLASS = 0x8000
+            ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),
+                                                     ABOVE_NORMAL_PRIORITY_CLASS)
+        except Exception:
+            pass
+
+    def validate_config(self):
+        warnings = []
+        enabled = [cb.isChecked() for cb in self.ch_en]
+        if not any(enabled):
+            warnings.append("No channel is enabled.")
+        trig_ch = self.trig_ch.currentIndex()
+        if not enabled[trig_ch] and not self.multi.isChecked():
+            warnings.append("The hardware trigger channel is disabled. Acquisition will fall back to channel A.")
+        if self.multi.isChecked() and not any(enabled):
+            warnings.append("Multi-channel trigger has no enabled channel.")
+        if self.dt.value() < 4:
+            warnings.append("Sample interval is unusually small (below 4 ns).")
+        if self.pre.value() + self.post.value() > 1e6:
+            warnings.append("Pre-trigger plus post-trigger exceeds 1 ms.")
+        if self.batch.value() < 10:
+            warnings.append("Capture batch size is very small; CPU usage may be high.")
+        if self.batch_ms.value() < 20:
+            warnings.append("Maximum batch wait is very short; partial batches may increase load.")
+        for i, ch in enumerate(enabled):
+            c = self.chs[i]
+            if ch:
+                rng = RANGES_MV[self.ch_rng[i].currentIndex()]
+                if abs(c["thr"]) > rng:
+                    warnings.append(f"Channel {CH_NAMES[i]} threshold exceeds its {rng:g} mV range.")
+                if c["roi_on"] and c["lo"] > rng:
+                    warnings.append(f"Channel {CH_NAMES[i]} PH ROI is outside its voltage range.")
+        folder = self.outdir.text().strip()
+        prefix = self.prefix.text().strip()
+        if not folder:
+            warnings.append("The output folder is empty.")
+        if not prefix:
+            warnings.append("The run prefix is empty.")
+        elif any(ch in prefix for ch in '<>:"/\\|?*'):
+            warnings.append("The run prefix contains characters that may be invalid in Windows filenames.")
+        if self.record.isChecked():
+            try:
+                Path(folder).mkdir(parents=True, exist_ok=True)
+            except OSError as ex:
+                warnings.append(f"Output folder cannot be created: {ex}")
+        return warnings
+
     def config(self):
         c = daqcore.Config()
         c.ch_enabled = [cb.isChecked() for cb in self.ch_en]
@@ -747,7 +872,10 @@ class MainWindow(QtWidgets.QMainWindow):
         c.resolution = self.resolution.currentIndex()
         c.target_dt_ns = self.dt.value()
         c.pre_ns, c.post_ns = self.pre.value(), self.post.value()
-        c.trigger_channel = self.trig_ch.currentIndex()
+        enabled = [cb.isChecked() for cb in self.ch_en]
+        requested_trigger = self.trig_ch.currentIndex()
+        c.trigger_channel = requested_trigger if enabled[requested_trigger] else next(
+            (i for i, on in enumerate(enabled) if on), 0)
         c.auto_trigger_ms = self.auto.value()
         c.batch = self.batch.value()
         c.max_batch_ms = self.batch_ms.value()
@@ -768,6 +896,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._json_path = d / f"{self.prefix.text()}_{stamp}.json"
         if self.record.isChecked():
             c.output_path = str(d / f"{self.prefix.text()}_{stamp}.pdaq")
+            self._backup_data_path = Path(c.output_path)
+        else:
+            self._backup_data_path = None
         meta = {k: (v if not isinstance(v, Path) else str(v)) for k, v in dict(
             coupling=["DC" if x["coupling"] == 0 else "AC" for x in self.chs],
             thresholds_mv=[x["thr"] for x in self.chs], edges=["rising" if x["edge"] == 0 else "falling" for x in self.chs],
@@ -787,18 +918,27 @@ class MainWindow(QtWidgets.QMainWindow):
             self.finish_run()
             return
         self.engine.stop()
+        warnings = self.validate_config()
+        if warnings:
+            if QtWidgets.QMessageBox.warning(
+                    self, "Check acquisition settings",
+                    "\n".join(f"- {w}" for w in warnings)) == QtWidgets.QMessageBox.Cancel:
+                return
         self._start_dt = datetime.now().astimezone()
         self._start_perf = time.perf_counter()
         cfg = self.config()
         if not any(cfg.ch_enabled):
             QtWidgets.QMessageBox.warning(self, "Config", "Enable at least one channel.")
             return
+        self._backup_last_mb = 0.0
+        self._backup_files = []
         err = self.engine.start(cfg)
         if err:
             QtWidgets.QMessageBox.critical(self, "Start failed", err)
             return
         acq_dt = datetime.now().astimezone()
-        self.view_ch.setCurrentIndex(cfg.trigger_channel)
+        first_enabled = next((i for i, on in enumerate(cfg.ch_enabled) if on), 0)
+        self.view_ch.setCurrentIndex(first_enabled)
         self.clear_all()
         self._rate_manual = False
         self.binner = RateBinner(self.engine, self.engine.stats().get("rearm_s", 0.0))
@@ -822,7 +962,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _write_run_json(self):
         try:
-            self._json_path.write_text(json.dumps(self.run_info, indent=2, default=str))
+            temp = self._json_path.with_name(self._json_path.name + ".tmp")
+            temp.write_text(json.dumps(self.run_info, indent=2, default=str), encoding="utf-8")
+            temp.replace(self._json_path)
         except OSError as ex:
             self.statusBar().showMessage(f"Could not write run json: {ex}", 5000)
 
@@ -863,6 +1005,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "analysis_busy_s": round(s["ana_busy_s"], 3),
             "acq_blocked_s": round(s["acq_wait_s"], 3),
             "encoding_params": {"word_bits": s["enc_bits"], "max_adc": s["max_adc_spec"], "amp_shift": s["amp_shift"]},
+            "backup_files": list(self._backup_files),
             "settings_at_end": self.get_settings(),
             "notes": self.notes.toPlainText(),
             "status": "error: " + s["error"] if s["error"] else "completed",
@@ -915,11 +1058,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def _draw_rate(self, ch):
         self._rate_dirty = False
         b, r, e, rr, re = self._rate_arrays(ch)
+        scale = [1.0, 1e-3, 1e-6][self.rate_scale.currentIndex()]
+        unit = ["Hz", "kHz", "MHz"][self.rate_scale.currentIndex()]
+        r, e, rr, re = r * scale, e * scale, rr * scale, re * scale
         t = b["t_mid"]
         ok = np.isfinite(r)
         self.rate_curve.setData(t[ok], r[ok])
         self.rate_err.setData(x=t[ok], y=r[ok], top=e[ok], bottom=e[ok])
-        self.cur_rate = float(r[ok][-1]) if ok.any() else 0.0
+        self.cur_rate = float(r[ok][-1] / scale) if ok.any() else 0.0
         show = self.roi_on.isChecked()
         ok2 = np.isfinite(rr) & show
         self.roi_curve.setData(t[ok2], rr[ok2])
@@ -927,9 +1073,57 @@ class MainWindow(QtWidgets.QMainWindow):
         self.roi_curve.setVisible(show); self.roi_err.setVisible(show)
         win = self.roll_w.value()
         m, sd, n = RateBinner.rolling(t, b["width"], r, win)
-        self.big_rate.setText(f"{m:,.1f} \u00b1 {sd:,.1f} Hz" if n else "-")
+        self.big_rate.setText(f"{m:,.3f} \u00b1 {sd:,.3f} {unit}" if n else "-")
         m, sd, n = RateBinner.rolling(t, b["width"], rr, win)
-        self.big_roi_rate.setText(f"{m:,.1f} \u00b1 {sd:,.1f} Hz" if n and show else "-")
+        self.big_roi_rate.setText(f"{m:,.3f} \u00b1 {sd:,.3f} {unit}" if n and show else "-")
+        self.p_rate.setLabel("left", "Rate", unit)
+        self.p_rate.setLogMode(y=self.rate_log.isChecked())
+
+    def update_all_channels_table(self, s):
+        if not self.show_all.isChecked():
+            return
+        for ch, letter in enumerate(CH_NAMES):
+            enabled = self.ch_en[ch].isChecked()
+            b, r, e, rr, re = self._rate_arrays(ch) if enabled else (None, None, None, None, None)
+            values = [letter, "Yes" if enabled else "No"]
+            if enabled and r is not None and len(r):
+                finite = r[np.isfinite(r)]
+                total = finite[-1] if len(finite) else 0.0
+                roi = rr[np.isfinite(rr)][-1] if np.isfinite(rr).any() else 0.0
+                pulses = int(s["pulses"][ch])
+                el = max(s["elapsed_s"], 1e-9)
+                live_pct = 100.0 * s["live_s"] / el
+                values.extend([f"{total:,.1f} Hz", f"{roi:,.1f} Hz", str(pulses), f"{live_pct:.1f}%"])
+            else:
+                values.extend(["-", "-", "-", "-"])
+            for col, value in enumerate(values):
+                item = QtWidgets.QTableWidgetItem(str(value))
+                item.setFlags(item.flags() & ~QtCore.Qt.ItemIsEditable)
+                self.all_table.setItem(ch, col, item)
+
+    def backup_data_file(self, s):
+        threshold = self.backup_mb.value() * 1e6
+        size = int(s.get("file_bytes", 0))
+        if threshold <= 0 or not self._run_dir or size < threshold:
+            return
+        current_mb = size / 1e6
+        if current_mb - self._backup_last_mb < self.backup_mb.value():
+            return
+        data_file = getattr(self, "_backup_data_path", None)
+        if data_file is None or not data_file.exists():
+            return
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dst = data_file.with_name(data_file.stem + f"_backup_{stamp}" + data_file.suffix)
+        try:
+            shutil.copy2(data_file, dst)
+            self._backup_last_mb = current_mb
+            self._backup_files.append(str(dst))
+            if self.run_info is not None:
+                self.run_info["backup_files"] = list(self._backup_files)
+                self._write_run_json()
+            self.statusBar().showMessage(f"Safety backup: {dst.name}", 5000)
+        except OSError as ex:
+            self.statusBar().showMessage(f"Safety backup failed: {ex}", 5000)
 
     def export_csv(self):
         """Write per-channel spectra, 2D PH x ToT matrix, area spectrum and rate-vs-time CSVs into the run folder."""
@@ -964,7 +1158,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 cnt, edges = np.histogram(a, bins=200, weights=h2[ii, jj].astype(float),
                                           range=(0, max(float(a.max()), 1.0)))
                 save("area", [edges[:-1], edges[1:], cnt], "area_lo_mVns,area_hi_mVns,counts", ["%.4f", "%.4f", "%.0f"])
-            b = self.binner.bins(self.rate_w.value(), ch, final=True)
+            b = self.binner.bins(self.csv_rate_bin.value(), ch, final=True)
             roi = c["roi_on"]
             nan = np.full(len(b["t_mid"]), np.nan)
             rr = np.where(b["t_mid"] - b["width"] / 2 >= self._roi_t0[ch] - 1e-9, b["roi_rate"], np.nan) if roi else nan
@@ -986,7 +1180,8 @@ class MainWindow(QtWidgets.QMainWindow):
                   self.trig_ch, self.edge, self.ch_trig, self.pre_ch, self.post_ch, self.merge_ch, self.auto, self.batch, self.batch_ms, self.filter, self.int_tau,
                   self.diff_tau, self.record, self.outdir, self.prefix, self.save_mode, self.save_every, self.multi,
                   self.encoding, self.stamps, self.sim, self.sim_rate, self.merge, self.roi_mode, self.roi_tlo, self.roi_thi,
-                  self.tri_p1, self.tri_t1, self.tri_p2, self.tri_t2, self.tri_p3, self.tri_t3, self.rate_mode, self.live_win]):
+                  self.tri_p1, self.tri_t1, self.tri_p2, self.tri_t2, self.tri_p3, self.tri_t3, self.rate_mode,
+                  self.live_win, self.backup_mb, self.csv_rate_bin, self.rate_scale, self.rate_log, self.show_all]):
             w.setEnabled(not running)
 
     def clear_all(self):
@@ -1030,6 +1225,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.p_rate.setXRange(0, max(s["elapsed_s"], self.rate_w.value()), padding=0.02)
         if self._rate_dirty:
             self._draw_rate(ch)
+        self.real_time_label.setText("Real time: " + datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"))
+        self.elapsed_time_label.setText(f"Elapsed: {s['elapsed_s']:.2f} s")
+        self.update_all_channels_table(s)
+        if s["running"]:
+            self.backup_data_file(s)
         self.update_saturation(s)
         if self.show_wf.isChecked() and s["waveform_gen"] != self.last_gen:
             self.last_gen = s["waveform_gen"]
