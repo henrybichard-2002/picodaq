@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+*.egg-info/
+.venv/
+.vscode/
+.spyproject/
+*.pyd
+*.dll
+*.obj
+*.lib
+*.exp
+*.pdaq
+captures/
+*.pdb

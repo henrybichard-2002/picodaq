@@ -1,0 +1,8 @@
+numpy
+pyqtgraph
+PyQt5
+pybind11
+ziglang
+pyinstaller
+cblind
+matplotlib
