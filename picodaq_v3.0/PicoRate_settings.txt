@@ -1,0 +1,50 @@
+PicoRate (console) - settings reference
+=======================================
+
+PicoRate records ONLY rate versus time. One CSV per run: <out>\<name>_<YYYYmmdd_HHMMSS>_rate.csv
+Channels A-D can be run at the same time, each with its own range, threshold, polarity, coupling and ROI.
+
+Usage
+-----
+  PicoRate.exe --ch A:range=1000,thr=50,roi=200-600 --ch B:range=2000,thr=100,falling --duration 600
+  PicoRate.exe --simulate --sim-rate 50000 --duration 10 --ch A:thr=40,roi=100-300
+
+Per-channel option  --ch LETTER[:key=value,...]   (repeat for every channel; default is A only)
+  range=<mV>   Full-scale input range: 10 20 50 100 200 500 1000 2000 5000 10000 20000. Pick the smallest range
+               that contains your pulses; pulse heights are digitised relative to this range.
+  thr=<mV>     Trigger threshold (absolute value, mV). Pulses must cross it to be counted.
+  falling      Negative-going pulses (trigger on the falling edge). Default is rising.
+  ac           AC coupling (default DC).
+  roi=LO-HI    Region of interest: only pulses with a pulse height between LO and HI mV are counted in the ROI rate.
+               Omit for no ROI (the ROI columns are then empty).
+
+Global options
+  --resolution {8,12,14,15,16}  ADC bits. Lower = faster. 12 is a good default.
+  --dt-ns       Target sample interval in ns (coarse = faster; 32 is fine for 1-3 us pulses at up to 100 kHz).
+  --pre-ns      Window kept before the trigger point (ns); sets the baseline.
+  --post-ns     Window kept after the trigger point (ns). MUST cover the whole pulse (e.g. 4000 for 1-3 us pulses).
+  --batch       Captures per rapid-block batch. Larger = less overhead; does not affect the rate values.
+  --max-batch-ms  Longest wait for a batch to fill (ms) at low rates.
+  --merge-ns    Re-trigger veto: a trigger arriving within this gap after a pulse is treated as the same pulse
+                (prevents double counting of ringing / long tails).
+  --window      Rolling-average window in seconds, used for the live "rate +- std" display.
+  --bin         Rate bin width in seconds (multiple of 0.01). One CSV row per channel every <bin> seconds.
+  --duration    Stop after N seconds (0 = run until q / Ctrl-C).
+  --out         Output folder.   --name  File prefix.
+  --json        Also write <...>_run.json (settings, real start/end time, runtime, notes).
+  --simulate    Synthetic pulses, no scope.   --sim-rate  Simulated trigger rate (Hz).
+
+CSV columns
+  channel        A-D
+  t_mid_s        Bin centre, seconds since run start
+  bin_s          Bin width (the last row may be shorter)
+  rate_hz        Dead-time corrected rate of valid pulses = N / live time
+  rate_err_hz    1-sigma error = sqrt(N) / live time (the y error bar)
+  rate_var_hz2   Variance = rate_err_hz^2
+  roi_rate_hz, roi_err_hz, roi_var_hz2   Same for pulses inside the ROI (empty if no ROI)
+  dead_frac      Fraction of the bin the scope was not live (re-arm dead time)
+
+Notes
+  * When more than one channel is enabled the scope triggers on an OR of the channels (if the driver supports it;
+    otherwise it falls back to the first channel's trigger).
+  * Rates are computed from a 10 ms time histogram kept in the C++ core, so they do not depend on batch size.
